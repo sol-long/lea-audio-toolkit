@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.bluetooth.BluetoothDevice;
+import android.bluetooth.BluetoothProfile;
 import android.os.ParcelUuid;
 import android.util.Log;
 
@@ -132,8 +133,10 @@ public class LeaEnabler extends XposedModule {
         log(Log.INFO, TAG, "init: registerCommandReceiver ok");
         hookBtReady(cl);
         log(Log.INFO, TAG, "init: hookBtReady ok");
-        scheduleAutoConnect(cl, "boot");
-        log(Log.INFO, TAG, "init: scheduleAutoConnect ok");
+        hookA2dpConnected(cl);
+        log(Log.INFO, TAG, "init: hookA2dpConnected ok");
+        startRecovery(cl, "boot");
+        log(Log.INFO, TAG, "init: startRecovery ok");
         connectOnce(cl);
     }
 
@@ -227,44 +230,323 @@ public class LeaEnabler extends XposedModule {
         }
         hook(m).intercept(chain -> {
             Object r = chain.proceed();
-            scheduleAutoConnect(cl, "bt-ready");
+            startRecovery(cl, "bt-ready");
             return r;
         });
         log(Log.INFO, TAG, "hook onBluetoothReady ok");
     }
 
-    private void scheduleAutoConnect(ClassLoader cl, String why) {
+    /**
+     * 看门狗节奏（毫秒）：
+     * 组正常 60 秒确认一次；组丢了但经典没连 15 秒等一次；组丢了且经典已连 8 秒重试一次
+     */
+    private static final long WD_RETRY_MS = 8000L;
+    private static final long WD_WAIT_MS = 15000L;
+    private static final long WD_IDLE_MS = 60000L;
+    /** 被管理的耳机没连着时：完全休眠，只等事件（30 分钟兜底） */
+    private static final long WD_DORMANT_MS = 1800000L;
+
+    /**
+     * 可被打断的等待：平时线程完全休眠（不轮询），只有 A2DP 连接事件会 notify 唤醒。
+     * 返回 true 表示被外部事件唤醒。
+     */
+    private static boolean sleepKickable(long ms) throws InterruptedException {
+        synchronized (sLock) {
+            if (sKickFlag) {
+                sKickFlag = false;
+                return true;
+            }
+            sLock.wait(ms);
+            if (sKickFlag) {
+                sKickFlag = false;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /** 唤醒看门狗（A2DP 连接等外部事件调用） */
+    private static void kickWatchdog() {
+        synchronized (sLock) {
+            sKickFlag = true;
+            sLock.notifyAll();
+        }
+    }
+
+    /** 连续失败时的退避：8s → 15s → 30s → 60s（封顶），避免耳机不在 LC3 时无限高频重试 */
+    private static long retryDelay(int failStreak) {
+        if (failStreak <= 3) {
+            return WD_RETRY_MS;
+        }
+        if (failStreak <= 6) {
+            return 15000L;
+        }
+        if (failStreak <= 10) {
+            return 30000L;
+        }
+        return 60000L;
+    }
+    private static final java.util.concurrent.atomic.AtomicBoolean sWatchdogOn =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 外部触发（A2DP 连接等）：打断等待，立刻重试。用 wait/notify，避免轮询唤醒 */
+    private static final Object sLock = new Object();
+    private static boolean sKickFlag = false;
+    /** 按名字关键字识别出的「被管理设备」地址（经典 + LE 都会收进来） */
+    private static final java.util.Set<String> sManagedMacs =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    /**
+     * 常驻看门狗（单线程，跟随蓝牙生命周期）。
+     *
+     * 背景：ColorOS 在经典 A2DP 重连后会把 LE Audio 组置空，且系统不会自己重连；
+     * 旧实现只在「蓝牙就绪后 6 秒」连一次，错过就永久停在 AAC。
+     *
+     * 策略：蓝牙开着就一直跑，蓝牙关掉/模块禁用才退出。
+     *  - 组正常：60 秒确认一次（几乎零开销）
+     *  - 组丢了且经典已连：15 秒重试一次（这时耳机正在用，值得试）
+     *  - 组丢了但经典也没连：60 秒等一次（耳机可能还在仓里）
+     */
+    private void startRecovery(ClassLoader cl, String why) {
         final String mac = prop(PROP_AUTO_MAC, "");
-        if (mac == null || mac.isEmpty()) {
+        if (mac == null || mac.isEmpty() || !enabled()) {
             return;
         }
-        log(Log.INFO, TAG, "autoConnect(" + why + ") for " + mac);
+        if (!sWatchdogOn.compareAndSet(false, true)) {
+            kickWatchdog();
+            log(Log.INFO, TAG, "watchdog(" + why + "): already running, kicked");
+            return;
+        }
+        log(Log.INFO, TAG, "watchdog(" + why + ") start for " + mac);
         new Thread(() -> {
+            int attempt = 0;
             try {
-                Thread.sleep(6000);
-                BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-                if (adapter == null || !adapter.isEnabled()) {
-                    log(Log.ERROR, TAG, "autoConnect: adapter not ready");
-                    return;
+                int offChecks = 0;
+                boolean idleLogged = false;
+                while (true) {
+                    if (!enabled()) {
+                        log(Log.INFO, TAG, "watchdog: stopped (disabled by prop)");
+                        return;
+                    }
+                    BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                    if (adapter == null || !adapter.isEnabled()) {
+                        // 刚启动/刚重启时 adapter 可能还没就绪：给约 30 秒宽限再退出
+                        if (++offChecks > 10) {
+                            log(Log.INFO, TAG, "watchdog: stopped (adapter off)");
+                            return;
+                        }
+                        Thread.sleep(3000L);
+                        continue;
+                    }
+                    offChecks = 0;
+
+                    // 只有「被管理的耳机（按名字关键字匹配）经典链路已连」时才需要动作。
+                    // 连的是别的耳机 / 耳机在仓里 → 完全休眠，不做任何连接尝试。
+                    boolean managed = managedClassicConnected(cl);
+                    if (!managed) {
+                        if (!idleLogged) {
+                            log(Log.INFO, TAG, "watchdog: idle (managed device not connected)");
+                            idleLogged = true;
+                        }
+                        attempt = 0;
+                        sleepKickable(WD_DORMANT_MS);
+                        continue;
+                    }
+                    idleLogged = false;
+
+                    boolean groupOk = leAudioGroupId(cl) >= 0;
+                    if (groupOk) {
+                        attempt = 0;
+                        // 组正常：我们的耳机在用且 LEA 已就绪，偶尔确认一次即可
+                        sleepKickable(WD_IDLE_MS);
+                        continue;
+                    }
+                    if (sleepKickable(1L)) {
+                        attempt = 0;
+                        log(Log.INFO, TAG, "watchdog: kicked, retry now");
+                    }
+                    if (!isBonded(mac)) {
+                        // LE-only 配对会被系统清理掉（实测 com.oplus.nas 参与）。
+                        // 补配对会弹系统配对框、必须人工确认，所以这里只记录、不自动配，
+                        // 交给 App 的「一键修复」在用户知情下执行。
+                        log(Log.INFO, TAG, "watchdog: bond missing for " + mac + ", wait for repair");
+                        if (sleepKickable(WD_IDLE_MS)) {
+                            attempt = 0;
+                        }
+                        continue;
+                    }
+                    attempt++;
+                    int before = leAudioGroupId(cl);
+                    Object r = connectDevice(cl, mac);
+                    Thread.sleep(2500L);
+                    int after = leAudioGroupId(cl);
+                    if (after >= 0) {
+                        log(Log.INFO, TAG, "watchdog: attempt " + attempt + " -> group " + after);
+                        attempt = 0;
+                        continue;
+                    }
+                    log(Log.INFO, TAG, "watchdog: attempt " + attempt + " -> " + r
+                            + " (group still " + before + ")");
+                    if (sleepKickable(retryDelay(attempt))) {
+                        attempt = 0;
+                        log(Log.INFO, TAG, "watchdog: kicked, backoff reset");
+                    }
                 }
-                BluetoothDevice dev = adapter.getRemoteDevice(mac);
-                Class<?> svc = Class.forName("com.android.bluetooth.le_audio.LeAudioService",
-                        false, cl);
-                Method get = svc.getDeclaredMethod("getLeAudioService");
-                get.setAccessible(true);
-                Object inst = get.invoke(null);
-                if (inst == null) {
-                    log(Log.ERROR, TAG, "autoConnect: LeAudioService null");
-                    return;
-                }
-                Method connect = svc.getDeclaredMethod("connect", BluetoothDevice.class);
-                connect.setAccessible(true);
-                Object ok = connect.invoke(inst, dev);
-                log(Log.INFO, TAG, "autoConnect: connect(" + mac + ") -> " + ok);
             } catch (Throwable t) {
-                log(Log.ERROR, TAG, "autoConnect failed: " + t);
+                log(Log.ERROR, TAG, "watchdog stopped: " + t);
+            } finally {
+                sWatchdogOn.set(false);
             }
-        }, "lea-auto-connect").start();
+        }, "lea-watchdog").start();
+    }
+
+    /**
+     * 被管理的耳机（名字含 match 关键字）当前是否已通过经典 A2DP 连接。
+     * 只认这一台：连别的耳机不应该触发任何 LEA 动作。
+     */
+    private boolean managedClassicConnected(ClassLoader cl) {
+        try {
+            Class<?> c = Class.forName("com.android.bluetooth.a2dp.A2dpService", false, cl);
+            java.lang.reflect.Method get = c.getDeclaredMethod("getA2dpService");
+            get.setAccessible(true);
+            Object inst = get.invoke(null);
+            if (inst == null) {
+                return false;
+            }
+            java.lang.reflect.Method m = c.getDeclaredMethod("getConnectedDevices");
+            m.setAccessible(true);
+            Object res = m.invoke(inst);
+            if (!(res instanceof java.util.List)) {
+                return false;
+            }
+            String kw = prop(PROP_MATCH, "");
+            String k = (kw == null || kw.isEmpty()) ? null : kw.toLowerCase();
+            for (Object o : (java.util.List<?>) res) {
+                if (!(o instanceof BluetoothDevice)) {
+                    continue;
+                }
+                BluetoothDevice d = (BluetoothDevice) o;
+                // 优先按之前捕获到的地址判断（连接瞬间名字常常还没解析出来）
+                if (sManagedMacs.contains(d.getAddress().toUpperCase())) {
+                    return true;
+                }
+                if (k != null) {
+                    String name = d.getName();
+                    if (name != null && name.toLowerCase().contains(k)) {
+                        sManagedMacs.add(d.getAddress().toUpperCase());
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    /** 该地址当前是否已配对 */
+    private static boolean isBonded(String mac) {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null || mac == null || mac.isEmpty()) {
+                return false;
+            }
+            BluetoothDevice dev = adapter.getRemoteDevice(mac);
+            return dev.getBondState() == BluetoothDevice.BOND_BONDED;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 主动发起 LE 配对（耳机不在 LC3 模式时会失败，属正常） */
+    private void rebond(ClassLoader cl, String mac) {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null) {
+                return;
+            }
+            BluetoothDevice dev = adapter.getRemoteDevice(mac);
+            Method m = BluetoothDevice.class.getMethod("createBond", int.class);
+            m.setAccessible(true);
+            log(Log.INFO, TAG, "watchdog: createBond(LE) -> " + m.invoke(dev, TRANSPORT_LE));
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "watchdog: rebond failed: " + t);
+        }
+    }
+
+    /** 读 LE Audio 当前活动组 id，-1 表示没有活动组 */
+    private static int leAudioGroupId(ClassLoader cl) {
+        try {
+            Class<?> svc = Class.forName("com.android.bluetooth.le_audio.LeAudioService", false, cl);
+            Method get = svc.getDeclaredMethod("getLeAudioService");
+            get.setAccessible(true);
+            Object inst = get.invoke(null);
+            if (inst == null) {
+                return -1;
+            }
+            Method m = svc.getDeclaredMethod("getActiveGroupId");
+            m.setAccessible(true);
+            Object v = m.invoke(inst);
+            return v instanceof Integer ? (Integer) v : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private Object connectDevice(ClassLoader cl, String mac) {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null) {
+                return "no adapter";
+            }
+            BluetoothDevice dev = adapter.getRemoteDevice(mac);
+            Class<?> svc = Class.forName("com.android.bluetooth.le_audio.LeAudioService", false, cl);
+            Method get = svc.getDeclaredMethod("getLeAudioService");
+            get.setAccessible(true);
+            Object inst = get.invoke(null);
+            if (inst == null) {
+                return "service null";
+            }
+            Method connect = svc.getDeclaredMethod("connect", BluetoothDevice.class);
+            connect.setAccessible(true);
+            return connect.invoke(inst, dev);
+        } catch (Throwable t) {
+            return "err: " + t;
+        }
+    }
+
+    /**
+     * 经典 A2DP 连上时立刻补一次 LE Audio。
+     * 从充电仓取出耳机时经典链路总是先连上，这一步能把 LEA 抢在几秒内拉回来。
+     */
+    private void hookA2dpConnected(ClassLoader cl) {
+        try {
+            Class<?> c = Class.forName("com.android.bluetooth.a2dp.A2dpService", false, cl);
+            Method target = null;
+            for (Method m : c.getDeclaredMethods()) {
+                if ("connectionStateChanged".equals(m.getName()) && m.getParameterCount() == 2) {
+                    target = m;
+                    break;
+                }
+            }
+            if (target == null) {
+                log(Log.WARN, TAG, "hookA2dp: connectionStateChanged not found");
+                return;
+            }
+            hook(target).intercept(chain -> {
+                Object r = chain.proceed();
+                try {
+                    Object st = chain.getArg(1);
+                    if (st instanceof Integer && (Integer) st == BluetoothProfile.STATE_CONNECTED) {
+                        // 谁连上不重要：交给 watchdog 用地址集合判断是不是被管理的耳机
+                        kickWatchdog();
+                    }
+                } catch (Throwable ignored) {
+                }
+                return r;
+            });
+            log(Log.INFO, TAG, "hookA2dp connectionStateChanged ok");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "hookA2dp failed: " + t);
+        }
     }
 
     /**
@@ -343,6 +625,10 @@ public class LeaEnabler extends XposedModule {
                         result = doConnect(cl, intent.getStringExtra("mac"));
                     } else if ("bond".equals(cmd)) {
                         result = doBond(intent.getStringExtra("mac"));
+                    } else if ("status".equals(cmd)) {
+                        result = doStatus(cl);
+                    } else if ("disconnect".equals(cmd)) {
+                        result = doDisconnect(cl, intent.getStringExtra("mac"));
                     } else {
                         result = "unknown cmd: " + cmd;
                     }
@@ -434,6 +720,49 @@ public class LeaEnabler extends XposedModule {
         } catch (Throwable t) {
             return "forget failed: " + t;
         }
+    }
+
+    /** 主动断开某台设备的 LE Audio（调试/管理页用） */
+    private String doDisconnect(ClassLoader cl, String mac) {
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter == null || mac == null) {
+                return "adapter/mac null";
+            }
+            BluetoothDevice dev = adapter.getRemoteDevice(mac.trim().toUpperCase());
+            Class<?> svc = Class.forName("com.android.bluetooth.le_audio.LeAudioService", false, cl);
+            Method get = svc.getDeclaredMethod("getLeAudioService");
+            get.setAccessible(true);
+            Object inst = get.invoke(null);
+            if (inst == null) {
+                return "service null";
+            }
+            Method disconnect = svc.getDeclaredMethod("disconnect", BluetoothDevice.class);
+            disconnect.setAccessible(true);
+            return "disconnect=" + disconnect.invoke(inst, dev);
+        } catch (Throwable t) {
+            return "disconnect failed: " + t;
+        }
+    }
+
+    /** 供 App 快速查询：group=<id>; bonded=<0|1>; mac=<auto_mac> */
+    private String doStatus(ClassLoader cl) {
+        StringBuilder sb = new StringBuilder();
+        int gid = leAudioGroupId(cl);
+        sb.append("group=").append(gid);
+        String mac = prop(PROP_AUTO_MAC, "");
+        sb.append("; mac=").append(mac);
+        int bonded = 0;
+        try {
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null && mac != null && !mac.isEmpty()) {
+                BluetoothDevice dev = adapter.getRemoteDevice(mac);
+                bonded = dev.getBondState() == BluetoothDevice.BOND_BONDED ? 1 : 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        sb.append("; bonded=").append(bonded);
+        return sb.toString();
     }
 
     private String doConnect(ClassLoader cl, String mac) {
@@ -626,8 +955,19 @@ public class LeaEnabler extends XposedModule {
                 Object self = chain.getThisObject();
                 ParcelUuid[] in = (ParcelUuid[]) chain.getArg(0);
                 boolean full = isTargetDevice(self);
+                String nm = deviceName(self);
+                String addr = deviceAddress(self);
+                if (nm != null && addr != null) {
+                    String kw = prop(PROP_MATCH, "");
+                    if (kw != null && !kw.isEmpty()
+                            && nm.toLowerCase().contains(kw.toLowerCase())) {
+                        if (sManagedMacs.add(addr.toUpperCase())) {
+                            log(Log.INFO, TAG, "managed device captured: " + addr + " (" + nm + ")");
+                        }
+                    }
+                }
                 log(Log.INFO, TAG, "setUuids: raw " + describe(in)
-                        + " name=" + deviceName(self) + " target=" + full);
+                        + " name=" + nm + " target=" + full);
                 ParcelUuid[] out = splice(in, full);
                 if (out != in) {
                     log(Log.INFO, TAG, "setUuids: spliced " + describe(out)
@@ -727,7 +1067,8 @@ public class LeaEnabler extends XposedModule {
         log(Log.INFO, TAG, "hook createBond ok (" + n + " overloads)");
     }
 
-    private boolean looksLikeLeAudio(BluetoothDevice dev) {        String match = prop(PROP_MATCH, "");
+    private boolean looksLikeLeAudio(BluetoothDevice dev) {
+        String match = prop(PROP_MATCH, "");
         String name = null;
         try {
             name = dev.getName();
@@ -839,6 +1180,22 @@ public class LeaEnabler extends XposedModule {
         }
         String suffix = prop(PROP_SUFFIX, "-LEA");
         return suffix == null || suffix.isEmpty() || name.contains(suffix);
+    }
+
+    /** 从 DeviceProperties 取地址，取不到就退回 mDevice */
+    private static String deviceAddress(Object props) {
+        try {
+            Object a = field(props, "mAddress");
+            if (a instanceof String && !((String) a).isEmpty()) {
+                return (String) a;
+            }
+            Object dev = field(props, "mDevice");
+            if (dev instanceof BluetoothDevice) {
+                return ((BluetoothDevice) dev).getAddress();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static String deviceName(Object props) {
