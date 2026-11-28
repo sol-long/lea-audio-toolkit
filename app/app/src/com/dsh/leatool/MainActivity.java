@@ -1,5 +1,6 @@
 package com.dsh.leatool;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
@@ -7,8 +8,10 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -22,25 +25,32 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * LEA Toolbox —— 单 Activity，全部界面用代码构建。
+ * LEA Toolbox v2.0.0 —— 单 Activity、两屏全部用代码构建。
  *
- * 安全边界：本 App 只做 setprop / LSPosed CLI / BLE 扫描 / 模块广播，
- * 绝不向耳机发送任何蓝牙厂商命令。
+ * <pre>
+ * Tab 1 状态      ：三态判定 + 一键修复 + 过程日志（{@link StatusView}）
+ * Tab 2 蓝牙管理  ：设备清单 / 连接 / 删除配对 / 批量多选（{@link BtManagerView}）
+ * </pre>
+ *
+ * <p>安全边界：只做 dumpsys 读取 + 模块广播（connect / forget / bond / status），
+ * 绝不向耳机发送任何蓝牙厂商命令，也不写固件。
  */
 public class MainActivity extends Activity {
 
     static final int TAB_STATUS = 0;
-    static final int TAB_ACTIONS = 1;
-    static final int TAB_SCAN = 2;
-    static final int TAB_DIAG = 3;
-    static final int TAB_WIZARD = 4;
-
+    static final int TAB_BT = 1;
     static final int REQ_BLE = 101;
-    static final long AUTO_REFRESH_MS = 8000L;
+
+    /** 采集完成回调（主线程）。 */
+    interface SnapshotCb {
+        void onSnapshot(DeviceInventory.Snapshot s);
+    }
 
     private Handler ui;
     private ExecutorService io;
@@ -49,32 +59,21 @@ public class MainActivity extends Activity {
     private TextView pill;
     private FrameLayout content;
 
-    private final TextView[] tabText = new TextView[5];
-    private final View[] tabBar = new View[5];
+    private final TextView[] tabText = new TextView[2];
+    private final View[] tabBar = new View[2];
 
-    StatusPage statusPage;
-    ActionsPage actionsPage;
-    ScanPage scanPage;
-    DiagPage diagPage;
-    WizardPage wizardPage;
+    private StatusView statusView;
+    private BtManagerView btView;
 
     /** 模块 com.dsh.lea 的 RESULT 广播（onCreate 注册，onDestroy 注销）。 */
     private BroadcastReceiver moduleReceiver;
 
-    private volatile Snapshot lastSnapshot;
-    private volatile boolean refreshing;
-    private boolean autoRefresh = true;
     private int tab = TAB_STATUS;
     private boolean destroyed;
 
-    private final Runnable autoTick = new Runnable() {
-        @Override
-        public void run() {
-            if (!destroyed && autoRefresh && tab == TAB_STATUS && !refreshing) {
-                refreshStatus();
-            }
-        }
-    };
+    /** 采集状态：同一时间只跑一次，多个页面等同一份结果。 */
+    private boolean collecting;
+    private final List<SnapshotCb> waiters = new ArrayList<SnapshotCb>();
 
     // -------------------------------------------------------------- 生命周期
 
@@ -87,13 +86,14 @@ public class MainActivity extends Activity {
         buildUi();
         ModuleBridge.init(this);
         registerModuleReceiver();
+        ensurePerms();
 
-        // 先探测 root（后台），再拉一次状态
-        io.execute(new Runnable() {
+        // 先探测 root（后台），再让第一屏拉一次状态
+        postIo(new Runnable() {
             @Override
             public void run() {
                 final boolean root = Shell.rootAvailable();
-                ui.post(new Runnable() {
+                onUi(new Runnable() {
                     @Override
                     public void run() {
                         updatePill(root);
@@ -101,43 +101,29 @@ public class MainActivity extends Activity {
                 });
             }
         });
-        refreshStatus();
+        statusView.onShown();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (autoRefresh && tab == TAB_STATUS) {
-            ui.removeCallbacks(autoTick);
-            ui.postDelayed(autoTick, AUTO_REFRESH_MS);
-        }
-        if (tab == TAB_WIZARD && wizardPage != null) {
-            wizardPage.onShown();
-        }
-    }
-
-    @Override
-    protected void onPause() {
-        super.onPause();
-        ui.removeCallbacks(autoTick);
-        if (scanPage != null) {
-            scanPage.stopScan(false);
-        }
-        if (wizardPage != null) {
-            wizardPage.onHidden();
+        if (tab == TAB_STATUS) {
+            statusView.onShown();
+        } else {
+            btView.onShown();
         }
     }
 
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (statusView != null) {
+            statusView.onDestroy();
+        }
+        if (btView != null) {
+            btView.onDestroy();
+        }
         ui.removeCallbacksAndMessages(null);
-        if (scanPage != null) {
-            scanPage.stopScan(false);
-        }
-        if (wizardPage != null) {
-            wizardPage.onDestroy();
-        }
         unregisterModuleReceiver();
         ModuleBridge.shutdown();
         io.shutdownNow();
@@ -157,14 +143,17 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
                                            int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_BLE && scanPage != null) {
-            boolean granted = grantResults != null && grantResults.length > 0;
-            for (int r : grantResults) {
-                if (r != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                    granted = false;
-                }
+        if (requestCode != REQ_BLE) {
+            return;
+        }
+        boolean granted = grantResults != null && grantResults.length > 0;
+        for (int r : grantResults) {
+            if (r != PackageManager.PERMISSION_GRANTED) {
+                granted = false;
             }
-            scanPage.onPermissionResult(granted);
+        }
+        if (!granted) {
+            toastLong("蓝牙权限被拒绝：删除配对 / 连接需要「附近的设备」权限，请到系统设置里授予");
         }
     }
 
@@ -191,7 +180,7 @@ public class MainActivity extends Activity {
         } catch (Throwable t) {
             moduleReceiver = null;
             toastLong("模块广播接收器注册失败：" + t.getClass().getSimpleName()
-                    + "（向导仍可用，只是不能删除配对）");
+                    + "（仍可查看状态，但不能连接 / 删除配对）");
         }
     }
 
@@ -205,6 +194,33 @@ public class MainActivity extends Activity {
             // 已注销 / 进程销毁，忽略
         }
         moduleReceiver = null;
+    }
+
+    // ------------------------------------------------------------------ 权限
+
+    private String[] neededPerms() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            return new String[]{Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_CONNECT};
+        }
+        return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
+    }
+
+    /** 首次进入就申请 BLUETOOTH_SCAN / CONNECT（旧版扫描页的逻辑搬到这里）。 */
+    private void ensurePerms() {
+        try {
+            List<String> need = new ArrayList<String>();
+            for (String p : neededPerms()) {
+                if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
+                    need.add(p);
+                }
+            }
+            if (!need.isEmpty()) {
+                requestPermissions(need.toArray(new String[0]), REQ_BLE);
+            }
+        } catch (Throwable t) {
+            toast("申请蓝牙权限失败：" + t.getClass().getSimpleName());
+        }
     }
 
     // ------------------------------------------------------------------ 界面
@@ -229,7 +245,7 @@ public class MainActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         hcol.addView(title);
         TextView sub = new TextView(this);
-        sub.setText("LE Audio 调试面板 · setprop / 诊断 / 扫描");
+        sub.setText("LE Audio · 状态 / 修复 + 蓝牙管理");
         sub.setTextSize(11f);
         sub.setTextColor(0xFF9FB3CC);
         hcol.addView(sub);
@@ -253,8 +269,8 @@ public class MainActivity extends Activity {
         // ---- Tab 栏
         LinearLayout tabs = Ui.row(this);
         tabs.setBackgroundColor(0xFFFFFFFF);
-        String[] names = {"状态", "操作", "探测", "诊断", "向导"};
-        for (int i = 0; i < 5; i++) {
+        String[] names = {"状态", "蓝牙管理"};
+        for (int i = 0; i < names.length; i++) {
             LinearLayout item = Ui.column(this);
             item.setGravity(Gravity.CENTER_HORIZONTAL);
             final int idx = i;
@@ -293,17 +309,10 @@ public class MainActivity extends Activity {
         root.addView(content, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        statusPage = new StatusPage(this);
-        actionsPage = new ActionsPage(this);
-        scanPage = new ScanPage(this);
-        diagPage = new DiagPage(this);
-        wizardPage = new WizardPage(this);
-
-        content.addView(statusPage.view(), fullParams());
-        content.addView(actionsPage.view(), fullParams());
-        content.addView(scanPage.view(), fullParams());
-        content.addView(diagPage.view(), fullParams());
-        content.addView(wizardPage.view(), fullParams());
+        statusView = new StatusView(this);
+        btView = new BtManagerView(this);
+        content.addView(statusView.view(), fullParams());
+        content.addView(btView.view(), fullParams());
 
         setContentView(root);
         selectTab(TAB_STATUS);
@@ -327,9 +336,8 @@ public class MainActivity extends Activity {
     }
 
     private FrameLayout.LayoutParams fullParams() {
-        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
+        return new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-        return p;
     }
 
     private GradientDrawable pillBg(int color) {
@@ -341,31 +349,17 @@ public class MainActivity extends Activity {
 
     void selectTab(int idx) {
         tab = idx;
-        View[] pages = {statusPage.view(), actionsPage.view(), scanPage.view(),
-                diagPage.view(), wizardPage.view()};
+        View[] pages = {statusView.view(), btView.view()};
         for (int i = 0; i < pages.length; i++) {
             pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             tabText[i].setTextColor(i == idx ? Ui.C_ACCENT : Ui.C_SUB);
             tabText[i].setTypeface(i == idx ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             tabBar[i].setVisibility(i == idx ? View.VISIBLE : View.INVISIBLE);
         }
-        ui.removeCallbacks(autoTick);
         if (idx == TAB_STATUS) {
-            if (lastSnapshot == null) {
-                refreshStatus();
-            } else if (autoRefresh) {
-                ui.postDelayed(autoTick, AUTO_REFRESH_MS);
-            }
-        } else if (idx == TAB_DIAG) {
-            diagPage.onShown();
-        } else if (idx == TAB_WIZARD) {
-            wizardPage.onShown();
-        }
-        if (idx != TAB_WIZARD && wizardPage != null) {
-            wizardPage.onHidden();
-        }
-        if (idx != TAB_SCAN && scanPage != null) {
-            scanPage.stopScan(false);
+            statusView.onShown();
+        } else {
+            btView.onShown();
         }
     }
 
@@ -375,22 +369,14 @@ public class MainActivity extends Activity {
         return Ui.dp(this, v);
     }
 
-    Handler handler() {
-        return ui;
-    }
-
-    ExecutorService io() {
-        return io;
-    }
-
     void onUi(Runnable r) {
-        if (!destroyed) {
+        if (!destroyed && r != null) {
             ui.post(r);
         }
     }
 
     void postIo(Runnable r) {
-        if (destroyed) {
+        if (destroyed || r == null) {
             return;
         }
         try {
@@ -412,11 +398,14 @@ public class MainActivity extends Activity {
         }
     }
 
-    void updatePill(boolean root) {
+    void updatePill(Boolean root) {
         if (pill == null) {
             return;
         }
-        if (root) {
+        if (root == null) {
+            pill.setText("检测中…");
+            pill.setBackground(pillBg(0x33FFFFFF));
+        } else if (root) {
             pill.setText("ROOT 已授权");
             pill.setBackground(pillBg(0x3327C06D));
         } else {
@@ -425,177 +414,115 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 二次确认对话框。所有写操作都必须经过这里。 */
-    void confirm(String title, String message, final Runnable onConfirm) {
+    /** 二次确认（默认「确认执行 / 取消」）。 */
+    void confirm(String title, String message, final Runnable onConfirm, final Runnable onCancel) {
+        confirm(title, message, "确认执行", onConfirm, onCancel);
+    }
+
+    /** 二次确认（自定义确认按钮文案）。 */
+    void confirm(String title, String message, String positive,
+                 final Runnable onConfirm, final Runnable onCancel) {
+        if (destroyed) {
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(message)
                 .setCancelable(true)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("确认执行", new DialogInterface.OnClickListener() {
+                .setNegativeButton("取消", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
-                        if (onConfirm != null) {
-                            onConfirm.run();
+                        if (onCancel != null) {
+                            onCancel.run();
+                        }
+                    }
+                })
+                .setPositiveButton(positive == null ? "确认执行" : positive,
+                        new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int w) {
+                                if (onConfirm != null) {
+                                    onConfirm.run();
+                                }
+                            }
+                        })
+                .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                    @Override
+                    public void onCancel(DialogInterface d) {
+                        if (onCancel != null) {
+                            onCancel.run();
                         }
                     }
                 })
                 .show();
     }
 
-    void showReport(String title, String body) {
-        new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage(body == null ? "" : body)
-                .setPositiveButton("知道了", null)
-                .show();
-    }
-
-    /** 需要 root 才能执行的动作：无 root / 未探测时给出明确提示，绝不崩溃。 */
-    void withRoot(final String what, final Runnable action) {
-        Boolean cached = Shell.rootCached();
-        if (cached == null) {
-            postIo(new Runnable() {
-                @Override
-                public void run() {
-                    final boolean ok = Shell.rootAvailable();
-                    onUi(new Runnable() {
-                        @Override
-                        public void run() {
-                            updatePill(ok);
-                            if (ok) {
-                                action.run();
-                            } else {
-                                noRoot(what);
-                            }
-                        }
-                    });
-                }
-            });
-            return;
-        }
-        if (!cached) {
-            noRoot(what);
-            return;
-        }
-        action.run();
-    }
-
-    private void noRoot(String what) {
-        toastLong("无 root：无法" + what + "。状态面板仍可查看（部分数据需要 root）。");
-    }
-
-    /** 有 root 时二次确认 + 执行，成功刷新状态，失败弹报告。 */
-    void confirmWrite(final String title, final String command, final String explain) {
-        withRoot(title, new Runnable() {
-            @Override
-            public void run() {
-                confirm(title, explain + "\n\n$ " + command, new Runnable() {
-                    @Override
-                    public void run() {
-                        execWrite(title, command);
-                    }
-                });
+    /** 打开 Roselink（柔水）；没装就跳应用市场。 */
+    void openRoselink() {
+        try {
+            Intent direct = getPackageManager()
+                    .getLaunchIntentForPackage(DeviceInventory.PKG_ROSELINK);
+            if (direct != null) {
+                startActivity(direct);
+                return;
             }
-        });
-    }
-
-    void execWrite(final String title, final String command) {
-        statusPage.setBusy(true);
-        postIo(new Runnable() {
-            @Override
-            public void run() {
-                final Shell.Result r = Shell.run(command, 30000);
-                onUi(new Runnable() {
-                    @Override
-                    public void run() {
-                        statusPage.setBusy(false);
-                        if (r.ok()) {
-                            toast("✓ " + title + " 已执行");
-                        } else {
-                            String head = r.timedOut ? "超时" : (r.error != null ? r.error
-                                    : ("exit " + r.code));
-                            showReport("✗ " + title + " 失败",
-                                    head + "\n\n$ " + command + "\n\n"
-                                            + trim(r.out.trim(), 2500));
-                        }
-                        refreshStatus();
-                    }
-                });
-            }
-        });
-    }
-
-    static String trim(String s, int max) {
-        if (s == null) {
-            return "";
+        } catch (Throwable ignored) {
+            // 落到市场
         }
-        if (s.length() <= max) {
-            return s;
-        }
-        return s.substring(0, max) + "\n…（已截断）";
-    }
-
-    // ------------------------------------------------------------ 状态刷新
-
-    Snapshot lastSnapshot() {
-        return lastSnapshot;
-    }
-
-    void setAutoRefresh(boolean on) {
-        autoRefresh = on;
-        ui.removeCallbacks(autoTick);
-        if (on && tab == TAB_STATUS) {
-            ui.postDelayed(autoTick, 600);
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("market://details?id=" + DeviceInventory.PKG_ROSELINK)));
+        } catch (Throwable t) {
+            toastLong("打不开 Roselink：没装 App，也没找到应用市场");
         }
     }
 
-    boolean autoRefresh() {
-        return autoRefresh;
-    }
+    // ------------------------------------------------------------ 采集调度
 
-    private boolean pendingRefresh;
-
-    void refreshStatus() {
+    /**
+     * 采集一次设备清单。同一时间只跑一个采集任务，后来的请求复用同一份结果
+     * （避免两屏同时刷新时重复跑 4 条 su 命令）。
+     */
+    void loadSnapshot(SnapshotCb cb) {
         if (destroyed) {
+            if (cb != null) {
+                cb.onSnapshot(null);
+            }
             return;
         }
-        if (refreshing) {
-            // 正在采集：标记一下，结束后立刻再来一轮（写完属性后需要立即看到新值）
-            pendingRefresh = true;
-            return;
+        synchronized (waiters) {
+            waiters.add(cb);
+            if (collecting) {
+                return;
+            }
+            collecting = true;
         }
-        refreshing = true;
-        statusPage.setBusy(true);
         postIo(new Runnable() {
             @Override
             public void run() {
-                Snapshot s = null;
+                DeviceInventory.Snapshot s = null;
                 try {
-                    s = StatusCollector.collect();
+                    s = DeviceInventory.collect();
                 } catch (Throwable ignored) {
+                    // 采集不允许崩
                 }
-                final Snapshot fs = s;
+                final DeviceInventory.Snapshot fs = s;
                 onUi(new Runnable() {
                     @Override
                     public void run() {
-                        refreshing = false;
-                        statusPage.setBusy(false);
-                        if (fs != null) {
-                            lastSnapshot = fs;
-                            statusPage.render(fs);
-                            updatePill(fs.root);
-                        } else {
-                            statusPage.renderError("状态采集失败（未知异常）");
+                        List<SnapshotCb> list = new ArrayList<SnapshotCb>();
+                        synchronized (waiters) {
+                            collecting = false;
+                            list.addAll(waiters);
+                            waiters.clear();
                         }
-                        if (pendingRefresh) {
-                            pendingRefresh = false;
-                            refreshStatus();
-                            return;
-                        }
-                        ui.removeCallbacks(autoTick);
-                        if (autoRefresh && tab == TAB_STATUS) {
-                            ui.postDelayed(autoTick, AUTO_REFRESH_MS);
+                        updatePill(fs == null ? null : Boolean.valueOf(!fs.needsRoot));
+                        for (SnapshotCb c : list) {
+                            try {
+                                c.onSnapshot(fs);
+                            } catch (Throwable ignored) {
+                                // 单个页面出错不影响其它页面
+                            }
                         }
                     }
                 });

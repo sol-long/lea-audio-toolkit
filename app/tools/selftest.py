@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """解析逻辑自测（纯 JVM，不需要设备）。
 
-把 app/src 里的纯逻辑类（Parsers / Shell / Snapshot / StatusCollector）单独编译后跑
+把 app/src 里的纯逻辑类（Parsers / Shell / DeviceInventory）单独编译后跑
 tools/selftest/ParseSelfTest.java，用 lea-enabler/dbg 下的真实 dump 做输入。
 
     python -X utf8 tools/selftest.py
@@ -22,8 +22,7 @@ JDK = os.environ.get("JAVA_HOME") or r"D:\Softwares\JAVA\JDK21"
 JAVAC = os.path.join(JDK, "bin", "javac.exe")
 JAVA = os.path.join(JDK, "bin", "java.exe")
 
-PURE = ["Parsers.java", "Shell.java", "Snapshot.java", "StatusCollector.java",
-        "WizardLogic.java"]
+PURE = ["Parsers.java", "Shell.java", "DeviceInventory.java"]
 
 
 def main():

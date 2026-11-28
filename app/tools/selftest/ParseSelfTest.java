@@ -7,11 +7,14 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 
 /**
- * 纯 JVM 自测：只依赖 Parsers / Shell（无 Android API），
- * 用 lea-enabler/dbg 下的真实 dump（一加 Ace 3V）验证解析结果。
+ * 纯 JVM 自测（不需要手机）：只依赖 Parsers / Shell / DeviceInventory（都没有 Android API）。
+ *
+ * <p>覆盖 v2.0.0 的全部解析与判定：
+ * 已配对设备（含打码地址）、LeAudioService 组（lead / state / 左右耳）、
+ * A2dpStateMachine、音频路由、LC3 配置名、通知电量、僵尸候选、三态判定、
+ * MAC / 名称 / 文案工具，以及 build() 全链路。
  */
 public class ParseSelfTest {
 
@@ -59,36 +62,29 @@ public class ParseSelfTest {
     public static void main(String[] args) throws Exception {
         String dbg = System.getProperty("dbg", "../lea-enabler/dbg");
         String fixtures = System.getProperty("fixtures", ".");
-        p("LEA Toolbox — 解析自测");
+        p("LEA Toolbox v2.0.0 — 解析自测");
         p("dump 目录: " + new File(dbg).getAbsolutePath());
         p("fixtures: " + new File(fixtures).getAbsolutePath());
         p();
 
-        testRealDumps(new File(dbg));
-        testConnectedDump(new File(fixtures));
+        testRealConnected(fixtures);
+        testRealNoGroup(dbg);
+        testRealGroup(dbg);
+        testBonded();
+        testLeaGroup();
         testA2dp();
-        testAudio();
-        testNotification();
-        testModule();
-        testProps();
-        testMacAndFilter();
-        testScanFilter();
-        testLogTidy();
-        testWizardBonded(new File(fixtures));
-        testWizardPre();
-        testWizardStepsAndPairs(new File(fixtures));
-        testWizardLc3();
-        testWizardLe();
-        testWizardActive();
-        testWizardFinish(new File(fixtures));
-        testWizardMessages();
-        testWizardRobustness();
+        testAudioRoute();
+        testLc3();
+        testBattery();
+        testZombie();
+        testThreeState();
+        testHelpers();
+        testFullPipeline(fixtures, dbg);
         testShellSmoke();
 
         p();
         p("结果: " + pass + " passed, " + fail + " failed");
 
-        // 以 UTF-8 落盘（报告里的中文不经过控制台编码）
         String out = System.getProperty("out", "");
         if (!out.isEmpty()) {
             try {
@@ -101,126 +97,387 @@ public class ParseSelfTest {
                 System.err.println("write report failed: " + t);
             }
         }
-        // 控制台只留 ASCII，供脚本判断
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) {
             System.exit(1);
         }
     }
 
-    // ------------------------------------------------------------ 真实 dump
+    // ------------------------------------------------------- 真实 dump：连接态
 
-    private static void testRealDumps(File dbg) throws Exception {
-        p("[1] 真实 dumpsys bluetooth_manager（OnePlus Ace 3V）");
-        File bt2 = new File(dbg, "bt2.txt");
-        File bt4 = new File(dbg, "bt4.txt");
-        if (!bt2.exists()) {
-            p("  SKIP  找不到 " + bt2.getAbsolutePath());
-            return;
-        }
-        String d2 = read(bt2);
-        eq("bt2 currentlyActiveGroupId", Parsers.activeGroupId(d2), "-1");
-        eq("bt2 mActiveAudioOutDevice", Parsers.activeAudioOut(d2), "null");
-        eq("bt2 isDualModeAudioEnabled", Parsers.dualModeAudioEnabled(d2), "false");
-        ok("bt2 能读到 mActiveDevice 回退值", Parsers.a2dpActiveDevice(d2) != null);
-        ok("bt2 未连接 A2DP，状态机块为空", Parsers.a2dpStates(d2).isEmpty());
-
-        if (!bt4.exists()) {
-            p("  SKIP  找不到 " + bt4.getAbsolutePath());
-            return;
-        }
-        String d4 = read(bt4);
-        eq("bt4 active configuration name", Parsers.activeConfigName(d4),
-                "Two-OneChan-SnkAse-Lc3_48_2_155octs_High_Reliability_2");
-        eq("bt4 ASE 状态回退", Parsers.aseStateFromDump(d4),
-                "ASE1=IDLE（来自 dumpsys，日志不可用时回退）");
-        ok("bt4 groupId 可解析", Parsers.activeGroupId(d4) != null);
-    }
-
-    /** 用户提供的"真实连接态"dump：ColorOS 会把 MAC 打码成 XX:XX:...，块标题带 === 和 (Active)。 */
-    private static void testConnectedDump(File root) throws Exception {
-        p();
-        p("[1b] 真实 A2DP 连接态 dump（dbg_bt_connected.txt，MAC 已打码）");
-        File f = new File(root, "dbg_bt_connected.txt");
+    private static void testRealConnected(String fixtures) throws Exception {
+        p("[1] 真实 bluetooth dump（dbg_bt_connected.txt，MAC 在部分段落被打码）");
+        File f = new File(fixtures, "dbg_bt_connected.txt");
         if (!f.exists()) {
             p("  SKIP  找不到 " + f.getAbsolutePath());
             return;
         }
         String d = read(f);
-        eq("打码后 currentlyActiveGroupId", Parsers.activeGroupId(d), "1");
-        eq("打码后 mActiveAudioOutDevice", Parsers.activeAudioOut(d), "XX:XX:XX:XX:74:04");
-        eq("打码后 isDualModeAudioEnabled", Parsers.dualModeAudioEnabled(d), "true");
-        eq("打码后 active configuration name", Parsers.activeConfigName(d),
-                "Two-OneChan-SnkAse-Lc3_48_2_155octs_High_Reliability_2");
 
-        Map<String, String> m = Parsers.a2dpStates(d);
-        eq("状态机块数量（不应走兜底）", Integer.valueOf(m.size()), Integer.valueOf(1));
-        String key = m.isEmpty() ? null : m.keySet().iterator().next();
-        eq("打码 MAC 的 key（带 Active 标记）", key, "XX:XX:XX:XX:74:51 (Active)");
-        eq("mConnectionState 只取第一个词", key == null ? null : m.get(key), "CONNECTED");
+        List<Parsers.Bonded> bonded = Parsers.bondedDevices(d);
+        eq("已配对数量", Integer.valueOf(bonded.size()), Integer.valueOf(4));
 
-        ok("ASE 表回退仍可解析", Parsers.aseStateFromDump(d) != null);
+        Parsers.Bonded classic = null;
+        Parsers.Bonded left = null;
+        Parsers.Bonded right = null;
+        Parsers.Bonded band = null;
+        for (Parsers.Bonded b : bonded) {
+            if ("84:1E:1A:0C:74:51".equals(b.mac)) {
+                classic = b;
+            }
+            if ("84:1E:1A:0C:74:04".equals(b.mac)) {
+                left = b;
+            }
+            if ("84:1E:1A:0C:B1:7F".equals(b.mac)) {
+                right = b;
+            }
+            if (b.mac.endsWith("E7:C5")) {
+                band = b;
+            }
+        }
+        ok("经典身份是 BR/EDR", classic != null && classic.isClassic());
+        eq("经典身份名字", classic == null ? null : classic.name, "ROSE OpenFeel MK2");
+        ok("74:04 是 LE + -LEA", left != null && left.isLe() && left.isLeaIdentity());
+        ok("B1:7F 是 LE + -LEA", right != null && right.isLe() && right.isLeaIdentity());
+        ok("经典身份不是 -LEA 身份", classic != null && !classic.isLeaIdentity());
+        ok("手环是 LE 但不是 -LEA 身份", band != null && band.isLe() && !band.isLeaIdentity());
+
+        Parsers.LeaGroup g = Parsers.leaGroup(d);
+        eq("组 id", Integer.valueOf(g.groupId), Integer.valueOf(1));
+        eq("组 lead", g.lead, "XX:XX:XX:XX:74:04");
+        eq("mActiveAudioOutDevice", g.activeAudioOut, "XX:XX:XX:XX:74:04");
+        eq("组内设备数", Integer.valueOf(g.devices.size()), Integer.valueOf(2));
+        Parsers.LeaDevice dl = g.find("84:1E:1A:0C:74:04");
+        Parsers.LeaDevice dr = g.find("84:1E:1A:0C:B1:7F");
+        ok("74:04 在组内且 Connected", dl != null && dl.connected());
+        eq("74:04 mSinkAudioLocation=2 → 右耳", dl == null ? null : dl.ear(), "R");
+        ok("B1:7F 在组内且 Connected", dr != null && dr.connected());
+        eq("B1:7F mSinkAudioLocation=1 → 左耳", dr == null ? null : dr.ear(), "L");
+        ok("lead 判定（打码地址按尾两段匹配）", g.isLead("84:1E:1A:0C:74:04"));
+        ok("非 lead 判定", !g.isLead("84:1E:1A:0C:B1:7F"));
+
+        Parsers.A2dp a2dp = Parsers.a2dpState(d);
+        eq("A2DP 状态机数量", Integer.valueOf(a2dp.states.size()), Integer.valueOf(1));
+        eq("A2DP 状态值只取第一个词",
+                a2dp.states.get("XX:XX:XX:XX:74:51"), "CONNECTED");
+        eq("A2DP active 标记", a2dp.activeMac, "XX:XX:XX:XX:74:51");
+        eq("A2DP 编解码器", a2dp.codec("84:1E:1A:0C:74:51"), "AAC");
+        ok("打码地址也能判定已连接", a2dp.connected("84:1E:1A:0C:74:51"));
+        ok("未连接的 LE 身份不算 A2DP 已连接",
+                !a2dp.connected("84:1E:1A:0C:74:04"));
+        ok("anyConnected", a2dp.anyConnected());
+
+        DeviceInventory.Snapshot s = DeviceInventory.build(d, null, null, null);
+        eq("build：设备数", Integer.valueOf(s.devices.size()), Integer.valueOf(4));
+        DeviceInventory.Device dl2 = s.byAddress("84:1E:1A:0C:74:04");
+        ok("build：74:04 是领机", dl2 != null && dl2.groupLead);
+        eq("build：74:04 是右耳", dl2 == null ? null : dl2.ear, "R");
+        eq("build：74:04 状态 Connected", dl2 == null ? null : dl2.leaState, "Connected");
+        DeviceInventory.Device dr2 = s.byAddress("84:1E:1A:0C:B1:7F");
+        eq("build：B1:7F 是左耳", dr2 == null ? null : dr2.ear, "L");
+        ok("build：B1:7F 不是领机", dr2 != null && !dr2.groupLead);
+        eq("build：经典设备 AAC", s.codecName, "AAC");
+        ok("build：经典设备 A2DP 已连接", s.classicConnected());
+        ok("build：有 -LEA 配对", s.hasLeaPaired());
+        eq("build：没有僵尸候选", Integer.valueOf(s.zombieCandidates().size()),
+                Integer.valueOf(0));
+        eq("build：音频设备 3 条", Integer.valueOf(s.audioDevices().size()),
+                Integer.valueOf(3));
+        eq("build：其他 1 条", Integer.valueOf(s.otherDevices().size()),
+                Integer.valueOf(1));
+        eq("build：领机描述", s.leadSummary(), "右耳（74:04）");
+        eq("build：没有音频 dump 时路由为 null", s.audioRoute, null);
+        eq("build：组在但没路由 → 未连接",
+                Integer.valueOf(DeviceInventory.stateOf(s)),
+                Integer.valueOf(DeviceInventory.ST_NOT_CONNECTED));
+        ok("build：没有日志时 logRead=false", !s.logRead);
     }
 
-    // ----------------------------------------------------------------- A2DP
+    // ------------------------------------------------ 真实 dump：组未激活（bt2）
+
+    private static void testRealNoGroup(String dbg) throws Exception {
+        p();
+        p("[2] 真实 dump bt2.txt（currentlyActiveGroupId: -1，且没有 -LEA 配对）");
+        File f = new File(dbg, "bt2.txt");
+        if (!f.exists()) {
+            p("  SKIP  找不到 " + f.getAbsolutePath());
+            return;
+        }
+        String d = read(f);
+        Parsers.LeaGroup g = Parsers.leaGroup(d);
+        eq("组 id", Integer.valueOf(g.groupId), Integer.valueOf(-1));
+        eq("组内设备数", Integer.valueOf(g.devices.size()), Integer.valueOf(0));
+        eq("lead 为空", g.lead, null);
+        ok("active()=false", !g.active());
+        eq("空组时 mActiveAudioOutDevice 为 null", g.activeAudioOut, null);
+
+        List<Parsers.Bonded> bonded = Parsers.bondedDevices(d);
+        eq("已配对数量", Integer.valueOf(bonded.size()), Integer.valueOf(3));
+        eq("空组时 A2DP 状态机为空",
+                Integer.valueOf(Parsers.a2dpState(d).states.size()), Integer.valueOf(0));
+
+        DeviceInventory.Snapshot s = DeviceInventory.build(d, null, null, null);
+        ok("没有 -LEA 配对", !s.hasLeaPaired());
+        eq("没有 -LEA → 耳机不在 LC3 模式",
+                Integer.valueOf(DeviceInventory.stateOf(s)),
+                Integer.valueOf(DeviceInventory.ST_NOT_LC3));
+    }
+
+    // ------------------------------------------------ 真实 dump：组已激活（bt4）
+
+    private static void testRealGroup(String dbg) throws Exception {
+        p();
+        p("[3] 真实 dump bt4.txt（组 1 激活 + 2 条 -LEA）");
+        File f = new File(dbg, "bt4.txt");
+        if (!f.exists()) {
+            p("  SKIP  找不到 " + f.getAbsolutePath());
+            return;
+        }
+        String d = read(f);
+        Parsers.LeaGroup g = Parsers.leaGroup(d);
+        eq("组 id", Integer.valueOf(g.groupId), Integer.valueOf(1));
+        eq("组 lead", g.lead, "XX:XX:XX:XX:74:04");
+        eq("组内设备数", Integer.valueOf(g.devices.size()), Integer.valueOf(2));
+
+        DeviceInventory.Snapshot s = DeviceInventory.build(d, null, null, null);
+        eq("设备数", Integer.valueOf(s.devices.size()), Integer.valueOf(3));
+        eq("领机描述", s.leadSummary(), "右耳（74:04）");
+        eq("组在但路由未知 → 未连接",
+                Integer.valueOf(DeviceInventory.stateOf(s)),
+                Integer.valueOf(DeviceInventory.ST_NOT_CONNECTED));
+
+        String cfgLine = null;
+        for (String line : d.split("\n")) {
+            if (line.contains("active configuration name")) {
+                cfgLine = line.trim();
+            }
+        }
+        eq("日志里的 LC3 配置名", Parsers.lc3ConfigName(cfgLine),
+                "Two-OneChan-SnkAse-Lc3_48_2_155octs_High_Reliability_2");
+        eq("配置名压短", DeviceInventory.codecLabel(Parsers.lc3ConfigName(cfgLine)),
+                "Lc3_48_2");
+    }
+
+    // ------------------------------------------------------ 已配对解析（合成）
+
+    private static void testBonded() {
+        p();
+        p("[4] Bonded devices 解析（打码地址 / LEA 条目 / 截断）");
+        String dump = "Bonded devices:\n"
+                + "    XX:XX:XX:XX:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    XX:XX:XX:XX:74:51 [BR/EDR][ 0x240404 ] ROSE OpenFeel MK2\n"
+                + "    84:1E:1A:0C:B1:7F [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "\n"
+                + "Scan Mode Changes:\n"
+                + "    84:1E:1A:0C:AA:AA [  LE  ][ 0x0 ] Phantom Device\n";
+        List<Parsers.Bonded> list = Parsers.bondedDevices(dump);
+        eq("条目数（Scan Mode 之后的行不算）", Integer.valueOf(list.size()),
+                Integer.valueOf(3));
+        Parsers.Bonded a = list.get(0);
+        eq("打码地址原样保留", a.mac, "XX:XX:XX:XX:74:04");
+        ok("打码地址尾两段匹配真实地址",
+                Parsers.sameDevice(a.mac, "84:1E:1A:0C:74:04"));
+        ok("打码地址也能识别 -LEA", a.isLeaIdentity());
+        eq("transport 规范化（去掉空格）", list.get(1).transport, "BR/EDR");
+        ok("BR/EDR 身份不是 LE", !list.get(1).isLe());
+        ok("经典身份不是 -LEA 身份", !list.get(1).isLeaIdentity());
+        eq("名字带 -LEA", list.get(2).name, "ROSE OpenFeel MK2-LEA");
+        ok("关键字匹配不区分大小写", list.get(1).nameContains("openfeel"));
+        ok("关键字不命中", !list.get(2).nameContains("Band"));
+        ok("label 含地址与名字", list.get(1).label().contains("XX:XX:XX:XX:74:51")
+                && list.get(1).label().contains("ROSE OpenFeel MK2"));
+
+        // 只用 sed 裁出来的一段也能解析
+        String seg = "  Bonded devices:\n"
+                + "    CC:FF:90:3C:E7:C5 [  LE  ][ 0x000000 ] HUAWEI Band 9-7C5\n";
+        eq("sed 片段也能解析", Integer.valueOf(Parsers.bondedDevices(seg).size()),
+                Integer.valueOf(1));
+        ok("空段返回空", Parsers.bondedDevices("Bonded devices:\n").isEmpty());
+        ok("无该段返回空", Parsers.bondedDevices("nothing here").isEmpty());
+        ok("null 安全", Parsers.bondedDevices(null).isEmpty());
+        ok("空串安全", Parsers.bondedDevices("").isEmpty());
+        // CRLF
+        eq("CRLF 行尾也能解析",
+                Integer.valueOf(Parsers.bondedDevices(
+                        "Bonded devices:\r\n"
+                                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] A-LEA\r\n").size()),
+                Integer.valueOf(1));
+    }
+
+    // ------------------------------------------------- LeAudioService 段解析
+
+    private static void testLeaGroup() {
+        p();
+        p("[5] LeAudioService 段：组 id / lead / 每台 state / 左右耳");
+        String dump = "Profile: VolumeControlService\n"
+                + "  mDevice: XX:XX:XX:XX:99:99\n"
+                + "    StateMachine: name=VolumeControlStateMachine state=Connected\n"
+                + "Profile: LeAudioService\n"
+                + "  isDualModeAudioEnabled: true\n"
+                + "  Active Groups information: \n"
+                + "    currentlyActiveGroupId: 2\n"
+                + "    mActiveAudioOutDevice: XX:XX:XX:XX:B1:7F\n"
+                + "    mHfpHandoverDevice:null\n"
+                + "  Group: 2\n"
+                + "    group lead: XX:XX:XX:XX:B1:7F\n"
+                + "  mDevice: XX:XX:XX:XX:B1:7F\n"
+                + "    StateMachine: name=LeAudioStateMachine state=Connected\n"
+                + "      mAclConnected: true\n"
+                + "      mSinkAudioLocation: 1\n"
+                + "  mDevice: XX:XX:XX:XX:74:04\n"
+                + "    StateMachine: name=LeAudioStateMachine state=Disconnected\n"
+                + "      mSinkAudioLocation: -1\n"
+                + "Profile: TbsService\n"
+                + "TbsService instance:\n";
+        Parsers.LeaGroup g = Parsers.leaGroup(dump);
+        eq("组 id", Integer.valueOf(g.groupId), Integer.valueOf(2));
+        eq("lead", g.lead, "XX:XX:XX:XX:B1:7F");
+        eq("activeAudioOut", g.activeAudioOut, "XX:XX:XX:XX:B1:7F");
+        eq("只统计 LeAudioService 段的设备", Integer.valueOf(g.devices.size()),
+                Integer.valueOf(2));
+        Parsers.LeaDevice r = g.find("84:1E:1A:0C:B1:7F");
+        eq("B1:7F 状态", r == null ? null : r.state, "Connected");
+        eq("location 1 → 左耳", r == null ? null : r.ear(), "L");
+        Parsers.LeaDevice l = g.find("84:1E:1A:0C:74:04");
+        eq("74:04 状态", l == null ? null : l.state, "Disconnected");
+        eq("location -1 → 左右耳未知", l == null ? null : l.ear(), null);
+        ok("Disconnected 的 connected() 为 false", l != null && !l.connected());
+        ok("lead 判定", g.isLead("84:1E:1A:0C:B1:7F"));
+        ok("非 lead 判定", !g.isLead("84:1E:1A:0C:74:04"));
+
+        // 没有组：currentlyActiveGroupId: -1，Group 段完全不存在
+        String noGroup = "Profile: LeAudioService\n"
+                + "  currentlyActiveGroupId: -1\n"
+                + "  mActiveAudioOutDevice: null\n"
+                + "\n"
+                + "Profile: TbsService\n";
+        Parsers.LeaGroup g2 = Parsers.leaGroup(noGroup);
+        eq("无组时 groupId=-1", Integer.valueOf(g2.groupId), Integer.valueOf(-1));
+        eq("无组时 mActiveAudioOutDevice=null", g2.activeAudioOut, null);
+        ok("无组时没有设备", g2.devices.isEmpty());
+        ok("无组时 active()=false", !g2.active());
+
+        // 只有 grep 出来的一行也能取组 id（groupIdNow 的兜底）
+        eq("单行 grep 也能取组 id",
+                Integer.valueOf(Parsers.leaGroup(
+                        "    currentlyActiveGroupId: 7\n").groupId),
+                Integer.valueOf(7));
+
+        // 组信息里 Group: N 在 currentlyActiveGroupId 缺失时兜底
+        eq("Group 行兜底",
+                Integer.valueOf(Parsers.leaGroup(
+                        "Profile: LeAudioService\n  Group: 3\n  group lead: null\n").groupId),
+                Integer.valueOf(3));
+        eq("lead 为 null 时不误判", Parsers.leaGroup(
+                "Profile: LeAudioService\n  group lead: null\n").lead, null);
+        ok("完全无该段时返回空组",
+                Parsers.leaGroup("nothing").devices.isEmpty()
+                        && Parsers.leaGroup("nothing").groupId == -1);
+        ok("null 安全", Parsers.leaGroup(null).groupId == -1);
+    }
+
+    // ------------------------------------------------------------- A2DP 解析
 
     private static void testA2dp() {
         p();
-        p("[2] A2dpStateMachine 解析");
+        p("[6] A2dpStateMachine：连接状态 / 编解码器 / 打码地址");
         String dump = "Profile: A2dpService\n"
-                + "  mActiveDevice: 84:1E:1A:0C:74:04\n"
-                + "A2dpStateMachine for 84:1E:1A:0C:74:04:\n"
-                + "  mCurrentDevice=84:1E:1A:0C:74:04\n"
-                + "  mConnectionState: CONNECTED\n"
-                + "A2dpStateMachine for 84:1E:1A:0C:74:51:\n"
-                + "  mConnectionState=DISCONNECTED\n";
-        Map<String, String> m = Parsers.a2dpStates(dump);
-        eq("状态机数量", Integer.valueOf(m.size()), Integer.valueOf(2));
-        eq("74:04 状态", m.get("84:1E:1A:0C:74:04"), "CONNECTED");
-        eq("74:51 状态", m.get("84:1E:1A:0C:74:51"), "DISCONNECTED");
-        eq("mActiveDevice", Parsers.a2dpActiveDevice(dump), "84:1E:1A:0C:74:04");
+                + "  mActiveDevice: 84:1E:1A:0C:74:51\n"
+                + "  === A2dpStateMachine for XX:XX:XX:XX:B1:7F (Active) ===\n"
+                + "    mConnectionState: CONNECTED, mLastConnectionState: CONNECTING\n"
+                + "    mCodecConfig: {codecName:AAC,mCodecType:1,mCodecPriority:2001}\n"
+                + "  === A2dpStateMachine for XX:XX:XX:XX:74:04 ===\n"
+                + "    mConnectionState: DISCONNECTED, mLastConnectionState: CONNECTED\n"
+                + "    mCodecConfig: {codecName:aptX Adaptive,mCodecType:16}\n"
+                + "Profile: HeadsetService\n"
+                + "  mConnectionState: 2\n";
+        Parsers.A2dp a = Parsers.a2dpState(dump);
+        eq("状态机数量", Integer.valueOf(a.states.size()), Integer.valueOf(2));
+        eq("B1:7F 状态", a.states.get("XX:XX:XX:XX:B1:7F"), "CONNECTED");
+        eq("74:04 状态不被后面的数字污染",
+                a.states.get("XX:XX:XX:XX:74:04"), "DISCONNECTED");
+        eq("active 标记", a.activeMac, "XX:XX:XX:XX:B1:7F");
+        eq("AAC 编解码器", a.codec("84:1E:1A:0C:B1:7F"), "AAC");
+        eq("带空格的编解码器", a.codec("84:1E:1A:0C:74:04"), "aptX Adaptive");
+        ok("打码地址判连接", a.connected("84:1E:1A:0C:B1:7F"));
+        ok("未连接判 false", !a.connected("84:1E:1A:0C:74:04"));
+        ok("anyConnected", a.anyConnected());
 
-        ok("空输入不炸", Parsers.a2dpStates(null).isEmpty());
-        ok("无块时为空", Parsers.a2dpStates("nothing here").isEmpty());
+        String noBlock = "Profile: A2dpService\n  mActiveDevice: 84:1E:1A:0C:74:04\n";
+        ok("没有状态机块时为空", Parsers.a2dpState(noBlock).states.isEmpty());
+        ok("没有块时 anyConnected=false", !Parsers.a2dpState(noBlock).anyConnected());
+        ok("空输入安全", Parsers.a2dpState(null).states.isEmpty());
+        ok("空串安全", Parsers.a2dpState("").states.isEmpty());
+        ok("无编解码器时返回 null", Parsers.a2dpState("A2dpStateMachine for "
+                + "84:1E:1A:0C:74:51:\n  mConnectionState: CONNECTED\n")
+                .codec("84:1E:1A:0C:74:51") == null);
     }
 
-    // ---------------------------------------------------------------- 音频路由
+    // ------------------------------------------------------------- 音频路由
 
-    private static void testAudio() {
+    private static void testAudioRoute() {
         p();
-        p("[3] dumpsys audio 路由解析");
+        p("[7] dumpsys audio 音乐路由");
         String audio = "AudioService:\n"
                 + "  Stream volumes (device: index)\n"
                 + "  - STREAM_MUSIC:\n"
                 + "      Muted: false\n"
-                + "      Min: 0\n"
-                + "      Max: 150\n"
-                + "      Current: 40 (speaker:0x40000000)\n"
                 + "      Devices: 2 (speaker, ble_headset)\n"
                 + "  - STREAM_RING:\n"
                 + "      Devices: 1 (speaker)\n";
-        String dev = Parsers.musicDevices(audio);
-        eq("Devices 行", dev, "Devices: 2 (speaker, ble_headset)");
-        eq("路由判定", Parsers.routeKind(dev), "ble_headset（LE Audio 通道）");
-
-        eq("经典蓝牙路由", Parsers.routeKind("Devices: 1 (bt_a2dp)"),
-                "bt_a2dp（经典蓝牙通道）");
-        eq("双通道", Parsers.routeKind("Devices: 2 (speaker, ble_headset, bt_a2dp)"),
-                "ble_headset + bt_a2dp（同时存在）");
-        eq("外放", Parsers.routeKind("Devices: 1 (speaker)"), "speaker（本机外放）");
-        eq("空值", Parsers.routeKind(null), "未知");
-
-        // 没有 STREAM_MUSIC 段时走回退
-        String noSection = "whatever\n   Devices: 1 (bt_a2dp)\n";
-        eq("无段落回退", Parsers.musicDevices(noSection), "Devices: 1 (bt_a2dp)");
-        ok("完全无信息返回 null", Parsers.musicDevices("nothing") == null);
+        eq("ble_headset（speaker 不啰嗦）", Parsers.audioMusicRoute(audio),
+                "ble_headset");
+        eq("经典路由", Parsers.audioMusicRoute(
+                "  - STREAM_MUSIC:\n      Devices: 1 (bt_a2dp)\n"), "bt_a2dp");
+        eq("双通道同时存在", Parsers.audioMusicRoute(
+                "  - STREAM_MUSIC:\n      Devices: 3 (speaker, ble_headset, bt_a2dp)\n"),
+                "ble_headset, bt_a2dp");
+        eq("外放", Parsers.audioMusicRoute(
+                "  - STREAM_MUSIC:\n      Devices: 1 (speaker)\n"), "speaker");
+        eq("有线 / USB", Parsers.audioMusicRoute(
+                "  - STREAM_MUSIC:\n      Devices: 2 (usb_device, wired_headset)\n"),
+                "usb, wired");
+        eq("无段落时按关键字兜底", Parsers.audioMusicRoute(
+                "whatever\n   Devices: 1 (bt_a2dp)\n"), "bt_a2dp");
+        eq("完全没有 Devices 行时兜底到提及 ble_headset 的行",
+                Parsers.audioMusicRoute("AudioPolicy: route ble_headset active\n"),
+                "ble_headset");
+        ok("无信息返回 null", Parsers.audioMusicRoute("nothing") == null);
+        ok("null 安全", Parsers.audioMusicRoute(null) == null);
+        ok("空串安全", Parsers.audioMusicRoute("") == null);
+        eq("未知设备原样返回", Parsers.audioMusicRoute(
+                "  - STREAM_MUSIC:\n      Devices: 1 (remote_submix)\n"),
+                "1 (remote_submix)");
     }
 
-    // ------------------------------------------------------------------ 电量
+    // ---------------------------------------------------------- LC3 配置名
 
-    private static void testNotification() {
+    private static void testLc3() {
         p();
-        p("[4] 通知电量解析");
+        p("[8] 蓝牙日志 active configuration name");
+        String line = "10-28 15:06:15.123  1234  5678 I bt_le_audio: "
+                + "active configuration name: Two-OneChan-SnkAse-Lc3_48_2_155octs";
+        eq("取冒号后的值", Parsers.lc3ConfigName(line),
+                "Two-OneChan-SnkAse-Lc3_48_2_155octs");
+        eq("多行取最后一行", Parsers.lc3ConfigName(
+                "active configuration name: Old_Config\n"
+                        + "active configuration name: New_Lc3_48_2\n"), "New_Lc3_48_2");
+        eq("行首有多余空白", Parsers.lc3ConfigName(
+                "   active configuration name:   Lc3_48_4  "), "Lc3_48_4");
+        ok("不是配置行返回 null", Parsers.lc3ConfigName("nothing useful") == null);
+        ok("值为 null 返回 null",
+                Parsers.lc3ConfigName("active configuration name: null") == null);
+        ok("空值返回 null",
+                Parsers.lc3ConfigName("active configuration name:   ") == null);
+        ok("null 安全", Parsers.lc3ConfigName(null) == null);
+        ok("空串安全", Parsers.lc3ConfigName("") == null);
+    }
+
+    // --------------------------------------------------------- 通知电量文本
+
+    private static void testBattery() {
+        p();
+        p("[9] 通知电量（android.text）");
         String dump = "Notification List:\n"
                 + "  NotificationRecord(0x1111: pkg=com.other uid=1000\n"
                 + "    extras=Bundle[{android.title=别的东西, android.text=hello world}]\n"
@@ -229,657 +486,296 @@ public class ParseSelfTest {
                 + "    extras=Bundle[{android.title=ROSE OpenFeel MK2, "
                 + "android.text=左耳: 87% 右耳: 84% 充电仓: 100%}]\n"
                 + "  )\n";
-        eq("目标包电量文本", Parsers.batteryText(dump, "cn.ikaile.ruoshui.client"),
+        eq("按包名取 android.text", Parsers.batteryText(dump, "cn.ikaile.ruoshui.client"),
                 "左耳: 87% 右耳: 84% 充电仓: 100%");
-
-        eq("String(...) 包装", Parsers.extractTextField("  android.text=String (左耳: 55%)"),
+        eq("grep 出来的一行也能解析",
+                Parsers.batteryText("    android.text=左耳: 12% 右耳: 13%",
+                        "cn.ikaile.ruoshui.client"),
+                "左耳: 12% 右耳: 13%");
+        eq("String(...) 包装", Parsers.batteryText("android.text=String (左耳: 55%)", null),
                 "左耳: 55%");
         ok("android.text=null 丢弃",
-                Parsers.extractTextField("  android.text=null") == null);
-        eq("grep 行直接解析", Parsers.batteryTextFromGrep("    android.text=左耳: 12% 右耳: 13%"),
-                "左耳: 12% 右耳: 13%");
-        ok("非电量文本不误判",
-                Parsers.batteryTextFromGrep("android.text=正在播放") == null);
-        ok("空 dump 不炸", Parsers.batteryText(null, "x") == null);
+                Parsers.batteryText("android.text=null", null) == null);
+        ok("不含包名的通知不误取",
+                Parsers.batteryText("NotificationRecord(0x1: pkg=com.other\n"
+                        + "  android.text=1%\n)", "cn.ikaile.ruoshui.client") == null);
+        ok("null 安全", Parsers.batteryText(null, "x") == null);
+        ok("空串安全", Parsers.batteryText("", "x") == null);
+        // 显示文案
+        eq("电量行转换", DeviceInventory.batteryLabel("左耳: 87% 右耳: 84% 充电仓: 100%"),
+                "电量：左 87% 右 84% 仓 100%");
+        eq("中文冒号也能转", DeviceInventory.batteryLabel("左耳：50% 右耳：40%"),
+                "电量：左 50% 右 40%");
+        ok("空电量返回 null", DeviceInventory.batteryLabel("  ") == null);
+        ok("null 电量返回 null", DeviceInventory.batteryLabel(null) == null);
     }
 
-    // ------------------------------------------------------------- LSPosed 模块
+    // ------------------------------------------------------------ 僵尸候选
 
-    private static void testModule() {
+    private static void testZombie() {
         p();
-        p("[5] LSPosed CLI 模块状态");
-        eq("enabled 行", Parsers.moduleState(
-                "ID  Name  State\ncom.dsh.lea  1.0.0  enabled\n", "com.dsh.lea"),
-                "enabled（已启用）");
-        eq("disabled 行", Parsers.moduleState(
-                "com.dsh.lea  1.0.0  [disabled]", "com.dsh.lea"),
-                "disabled（已禁用）");
-        eq("勾选样式", Parsers.moduleState("[x] com.dsh.lea", "com.dsh.lea"),
-                "enabled（已启用）");
-        eq("未安装", Parsers.moduleState("com.other  enabled", "com.dsh.lea"),
-                "未找到模块（未安装？）");
-        eq("空输出", Parsers.moduleState("", "com.dsh.lea"), "未知（无输出）");
-    }
-
-    // ------------------------------------------------------------------ 属性
-
-    private static void testProps() {
-        p();
-        p("[6] getprop 解析");
-        eq("true 值", Parsers.propValue("true\n"), "true");
-        ok("null 视为未设置", Parsers.propValue(" null \n") == null);
-        ok("空视为未设置", Parsers.propValue("\n") == null);
-
-        String getprop = "[persist.sys.lea.auto_mac]: [84:1E:1A:0C:74:51]\n"
-                + "[persist.sys.lea.target_macs]: []\n"
-                + "[persist.sys.lea.enable]: [1]\n"
-                + "[ro.build.version.sdk]: [34]\n";
-        List<String> keys = Parsers.leaPropKeys(getprop);
-        eq("persist.sys.lea.* 数量", Integer.valueOf(keys.size()), Integer.valueOf(3));
-        ok("包含 auto_mac", keys.contains("persist.sys.lea.auto_mac"));
-
-        String filtered = Parsers.filterProps(getprop,
-                new String[]{"persist.sys.lea.", "bluetooth"});
-        ok("过滤掉无关属性", filtered != null && !filtered.contains("ro.build.version.sdk"));
-        ok("保留 lea 属性", filtered != null && filtered.contains("persist.sys.lea.enable"));
-        ok("空输入返回 null", Parsers.filterProps(null, new String[]{"a"}) == null);
-
-        eq("取值", Parsers.stripGetpropLine("[persist.sys.lea.enable]: [1]"), "1");
-    }
-
-    // ------------------------------------------------------------- MAC / 名称
-
-    private static void testMacAndFilter() {
-        p();
-        p("[7] MAC 与设备名过滤");
-        ok("大写 MAC", Parsers.isMac("84:1E:1A:0C:74:04"));
-        ok("小写 MAC", Parsers.isMac("84:1e:1a:0c:74:04"));
-        ok("无分隔符不算", !Parsers.isMac("841E1A0C7404"));
-        ok("长度不对不算", !Parsers.isMac("84:1E:1A:0C:74"));
-        ok("null 不算", !Parsers.isMac(null));
-
-        eq("列表规范化",
-                Parsers.normalizeMacList("84:1e:1a:0c:74:04, 84:1e:1a:0c:74:51"),
-                "84:1E:1A:0C:74:04,84:1E:1A:0C:74:51");
-        ok("列表含非法项返回 null",
-                Parsers.normalizeMacList("84:1e:1a:0c:74:04,xyz") == null);
-        ok("空列表返回 null", Parsers.normalizeMacList("  ") == null);
-
-        ok("OpenFeel 命中", Parsers.isLeaCandidateName("ROSE OpenFeel MK2"));
-        ok("小写 openfeel 命中", Parsers.isLeaCandidateName("rose openfeel"));
-        ok("-LEA 命中", Parsers.isLeaCandidateName("ROSE-Lea-01"));
-        ok("普通设备不命中", !Parsers.isLeaCandidateName("Mi Smart Band 8"));
-        ok("null 不命中", !Parsers.isLeaCandidateName(null));
-
-        eq("最后一行", Parsers.lastLine("a\n\nb\n"), "b");
-        ok("空文本最后一行", Parsers.lastLine("") == null);
-    }
-
-    // ------------------------------------------------------------ 扫描过滤
-
-    private static void testScanFilter() {
-        p();
-        p("[8] 扫描多条件过滤（名称 / OUI 前缀 / 显示全部）");
-        String[] p1 = Parsers.parsePrefixes("84:1e:1a");
-        eq("前缀数量", Integer.valueOf(p1.length), Integer.valueOf(1));
-        eq("前缀规范化", p1.length == 1 ? p1[0] : null, "84:1E:1A");
-
-        String[] multi = Parsers.parsePrefixes("84:1E:1A, aa:bb, zz:zz");
-        eq("多前缀 + 非法项被丢弃", Integer.valueOf(multi.length), Integer.valueOf(2));
-
-        // 耳机真实情况：广播里没有名字，只能靠 OUI 命中
-        eq("无名 + OUI 命中（左耳）",
-                Parsers.scanMatchReason(null, "84:1E:1A:0C:74:04", p1, false),
-                "MAC 前缀 84:1E:1A");
-        eq("无名 + OUI 命中（右耳，小写地址）",
-                Parsers.scanMatchReason(null, "84:1e:1a:0c:b1:7f", p1, false),
-                "MAC 前缀 84:1E:1A");
-        eq("名称命中优先生效",
-                Parsers.scanMatchReason("ROSE OpenFeel MK2", "AA:BB:CC:DD:EE:FF", p1, false),
-                "名称");
-        ok("都不命中则不列出",
-                Parsers.scanMatchReason(null, "AA:BB:CC:DD:EE:FF", p1, false) == null);
-        ok("有名字但不匹配也不列出",
-                Parsers.scanMatchReason("Mi Band 8", "AA:BB:CC:DD:EE:FF", p1, false) == null);
-        eq("显示全部兜底",
-                Parsers.scanMatchReason(null, "AA:BB:CC:DD:EE:FF", p1, true), "显示全部");
-        eq("显示全部时名字为空也列出",
-                Parsers.scanMatchReason("随便什么", "11:22:33:44:55:66", p1, true), "显示全部");
-        ok("空前缀不炸",
-                Parsers.scanMatchReason(null, "AA:BB:CC:DD:EE:FF",
-                        Parsers.parsePrefixes(""), false) == null);
-    }
-
-    // ---------------------------------------------------------- 日志行分隔符
-
-    private static void testLogTidy() {
-        p();
-        p("[9] ASE 日志行粘连补分隔符");
-        eq("粘连行", Parsers.tidyAseLine("ASE id: 0x1ASE state: Idle (0x0)"),
-                "ASE id: 0x1 · ASE state: Idle (0x0)");
-        eq("正常行不变", Parsers.tidyAseLine("  ASE state: Streaming (0x2)  "),
-                "ASE state: Streaming (0x2)");
-        eq("多空白压缩", Parsers.tidyAseLine("ASE id:  0x2   ASE state: Idle (0x0)"),
-                "ASE id: 0x2 ASE state: Idle (0x0)");
-        ok("空行返回 null", Parsers.tidyAseLine("   ") == null);
-        ok("null 安全", Parsers.tidyAseLine(null) == null);
-    }
-
-    // ------------------------------------------------------------ 向导：配对列表
-
-    private static WizardLogic.Inputs base() {
-        WizardLogic.Inputs in = new WizardLogic.Inputs();
-        in.root = true;
-        in.modulesOut = "ID  Name  State\ncom.dsh.lea  1.0.0  enabled\n";
-        in.leaEnablerCount = 27;
-        in.dualProp = "true";
-        in.whiteListProp = "false";
-        in.btOn = "1";
-        in.roselinkOut = "package:cn.ikaile.ruoshui.client";
-        return in;
-    }
-
-    private static void testWizardBonded(File root) throws Exception {
-        p();
-        p("[11] 向导 · Bonded devices 解析（真实 dbg_bt_connected.txt）");
-        File f = new File(root, "dbg_bt_connected.txt");
-        if (!f.exists()) {
-            p("  SKIP  找不到 " + f.getAbsolutePath());
-            return;
-        }
-        String d = read(f);
-        List<Parsers.Bonded> all = Parsers.bondedDevices(d);
-        eq("Bonded 设备数量", Integer.valueOf(all.size()), Integer.valueOf(4));
-
-        Parsers.Bonded classic = null;
-        Parsers.Bonded left = null;
-        Parsers.Bonded band = null;
-        for (Parsers.Bonded b : all) {
-            if ("84:1E:1A:0C:74:51".equals(b.mac)) {
-                classic = b;
-            }
-            if ("84:1E:1A:0C:74:04".equals(b.mac)) {
-                left = b;
-            }
-            if (b.mac.endsWith("E7:C5")) {
-                band = b;
-            }
-        }
-        ok("找到 [BR/EDR] 经典身份", classic != null && classic.isClassic());
-        eq("经典身份名字", classic == null ? null : classic.name, "ROSE OpenFeel MK2");
-        ok("找到 [LE] -LEA 身份", left != null && left.isLe());
-        eq("LE 身份名字", left == null ? null : left.name, "ROSE OpenFeel MK2-LEA");
-        ok("手环是 LE 且不是经典身份", band != null && band.isLe() && !band.isClassic());
-        ok("关键字 OpenFeel 命中 LE 身份", left != null && left.nameContains("OpenFeel"));
-        ok("关键字不命中手环", band != null && !band.nameContains("OpenFeel"));
-
-        java.util.Set<String> conn = Parsers.connectedMacs(d);
-        ok("连接集合含打码的经典地址", conn.contains("XX:XX:XX:XX:74:51"));
-        ok("连接集合含打码的 LE 地址", conn.contains("XX:XX:XX:XX:74:04"));
-        Parsers.markConnected(all, conn);
-        ok("经典身份标记为当前连接", classic != null && classic.connected);
-        ok("LE 身份标记为当前连接", left != null && left.connected);
-        ok("手环未被误标为连接", band != null && !band.connected);
-
-        ok("打码地址可匹配（尾两段）",
-                Parsers.sameDevice("84:1E:1A:0C:74:04", "XX:XX:XX:XX:74:04"));
-        ok("尾两段不同不匹配",
-                !Parsers.sameDevice("84:1E:1A:0C:74:04", "XX:XX:XX:XX:74:51"));
-        ok("两个完整地址不同不匹配",
-                !Parsers.sameDevice("84:1E:1A:0C:74:04", "84:1E:1A:0C:B1:7F"));
-        ok("无 Bonded 段返回空", Parsers.bondedDevices("nothing here").isEmpty());
-        ok("null 安全", Parsers.bondedDevices(null).isEmpty());
-    }
-
-    // ------------------------------------------------------------ 向导：第 0 步
-
-    private static void testWizardPre() {
-        p();
-        p("[12] 向导 · 第 0 步前置检查");
-        WizardLogic.Result r = WizardLogic.eval(0, base());
-        eq("全部满足 → PASS", r.status, WizardLogic.Status.PASS);
-        eq("检查项数量", Integer.valueOf(r.checks.size()), Integer.valueOf(7));
-        ok("结论是可开始", r.headline.contains("可以开始"));
-
-        WizardLogic.Inputs noRoot = base();
-        noRoot.root = false;
-        r = WizardLogic.eval(0, noRoot);
-        eq("无 root → FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("建议去 ReSukiSU 授权", r.advice.contains("ReSukiSU"));
-
-        WizardLogic.Inputs disabled = base();
-        disabled.modulesOut = "com.dsh.lea  1.0.0  [disabled]";
-        r = WizardLogic.eval(0, disabled);
-        eq("模块禁用 → FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("第 2 项是模块", !r.checks.get(WizardLogic.C_MODULE).pass);
-
-        WizardLogic.Inputs noInject = base();
-        noInject.leaEnablerCount = 0;
-        r = WizardLogic.eval(0, noInject);
-        ok("日志 0 行 [LeaEnabler] → 注入项失败",
-                !r.checks.get(WizardLogic.C_INJECT).pass);
-
-        WizardLogic.Inputs noLog = base();
-        noLog.leaEnablerCount = -1;
-        r = WizardLogic.eval(0, noLog);
-        ok("日志读不到时提示需要 root",
-                r.checks.get(WizardLogic.C_INJECT).detail.contains("root"));
-
-        WizardLogic.Inputs propsBad = base();
-        propsBad.dualProp = "false";
-        propsBad.whiteListProp = "true";
-        propsBad.btOn = "0";
-        propsBad.roselinkOut = null;
-        r = WizardLogic.eval(0, propsBad);
-        ok("双模项失败", !r.checks.get(WizardLogic.C_DUAL).pass);
-        ok("白名单项失败", !r.checks.get(WizardLogic.C_WHITE_LIST).pass);
-        ok("蓝牙项失败", !r.checks.get(WizardLogic.C_BT_ON).pass);
-        ok("Roselink 项失败", !r.checks.get(WizardLogic.C_ROSELINK).pass);
-        eq("失败数", Integer.valueOf(r.failCount()), Integer.valueOf(4));
-    }
-
-    // ------------------------------------------------- 向导：第 1/2 步
-
-    private static void testWizardStepsAndPairs(File root) throws Exception {
-        p();
-        p("[13] 向导 · 第 1/2 步（AAC 模式 / 经典配对）");
-        File f = new File(root, "dbg_bt_connected.txt");
-        String real = f.exists() ? read(f) : "";
-        if (!real.isEmpty()) {
-            WizardLogic.Inputs in = base();
-            in.btDump = real;
-            WizardLogic.Result r = WizardLogic.eval(1, in);
-            eq("真实连接态 → 第 1 步 PASS", r.status, WizardLogic.Status.PASS);
-            eq("识别出 1 条经典身份",
-                    Integer.valueOf(r.classicDevices.size()), Integer.valueOf(1));
-            eq("识别出 2 条 LE 身份",
-                    Integer.valueOf(r.leDevices.size()), Integer.valueOf(2));
-
-            r = WizardLogic.eval(2, in);
-            eq("真实连接态 → 第 2 步 PASS", r.status, WizardLogic.Status.PASS);
-            ok("第 2 步不误报僵尸", !r.zombie);
-        } else {
-            p("  SKIP  找不到真实 dump");
-        }
-
-        String onlyLe = "Bonded devices:\n"
-                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
-        WizardLogic.Inputs lc3 = base();
-        lc3.btDump = onlyLe;
-        WizardLogic.Result r = WizardLogic.eval(1, lc3);
-        eq("只有 -LEA → 第 1 步 FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("判定「耳机在 LC3 模式」", r.headline.contains("LC3"));
-        ok("建议用 Roselink 切回 AAC", r.advice.contains("Roselink"));
-        ok("含复位兜底提示", r.advice.contains("10 秒"));
-
-        r = WizardLogic.eval(2, lc3);
-        eq("只有 -LEA → 第 2 步 FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("指引里强调「不带 -LEA」", r.advice.contains("不带 -LEA"));
-
-        WizardLogic.Inputs timeout = base();
-        timeout.btDump = onlyLe;
-        timeout.pairTimedOut = true;
-        r = WizardLogic.eval(2, timeout);
-        ok("配对超时 → 触发僵尸分支", r.zombie);
-        ok("僵尸原因含「30 秒」", r.zombieReason.contains("30"));
-
-        WizardLogic.Inputs auth = base();
-        auth.btDump = onlyLe;
-        auth.btLog = "pairing_report_bond_state_change: bd_addr=XX, status: 9\n";
-        r = WizardLogic.eval(2, auth);
-        ok("日志 status: 9 → 僵尸分支", r.zombie);
-        ok("僵尸原因含认证失败", r.zombieReason.contains("认证失败"));
-    }
-
-    // ------------------------------------------------- 向导：第 3 步
-
-    private static WizardLogic.Check check(WizardLogic.Result r, String keyword) {
-        for (WizardLogic.Check c : r.checks) {
-            if (c.label.contains(keyword)) {
-                return c;
-            }
-        }
-        return new WizardLogic.Check("(missing:" + keyword + ")", false, "", null, false);
-    }
-
-    private static void testWizardLc3() {
-        p();
-        p("[14] 向导 · 第 3 步（人工确认 + 自动佐证）");
-        String bt = "Bonded devices:\n"
-                + "    84:1E:1A:0C:74:51 [BR/EDR][ 0x240404 ] ROSE OpenFeel MK2\n";
-        String leaBt = bt
-                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
-        String eirLog = "===EIR===\n"
-                + "[btif_dm.cc:2102] btif_dm_search_devices_evt: "
-                + "0000184e-0000-1000-8000-00805f9b34fb\n"
-                + "[btm_inq.cc:2453] BTM_GetEirUuidList: 0x184E\n"
-                + "[btm_inq.cc:2453] BTM_GetEirUuidList: 0x1846\n";
-
-        // 1) 有佐证但没勾选 → 等待人工确认（不能自动通过）
-        WizardLogic.Inputs in = base();
-        in.btDump = bt;
-        in.btLog = eirLog;
-        WizardLogic.Result r = WizardLogic.eval(3, in);
-        eq("没勾选 → 等待人工确认（FAIL）", r.status, WizardLogic.Status.FAIL);
-        ok("EIR 佐证通过", check(r, "btif_dm_search_devices_evt").pass);
-        ok("建议里让你勾选", r.advice.contains("勾选"));
-
-        // 2) 勾选后即使没有任何佐证也能通过（用户要求：无信号 + 勾选 = 允许下一步）
-        in = base();
-        in.btDump = bt;
-        in.btLog = null;
-        in.lc3Confirmed = true;
-        r = WizardLogic.eval(3, in);
-        eq("勾选 + 无任何佐证 → PASS", r.status, WizardLogic.Status.PASS);
-        ok("无佐证时给出灰色提示", r.footnote.contains("未检测到自动佐证"));
-        eq("佐证不计入失败", Integer.valueOf(r.failCount()), Integer.valueOf(0));
-
-        // 3) 三条佐证分别命中
-        in = base();
-        in.btDump = bt;
-        in.btLog = eirLog;
-        in.lc3Confirmed = true;
-        r = WizardLogic.eval(3, in);
-        ok("佐证 1：btif_dm EIR UUID", check(r, "btif_dm_search_devices_evt").pass);
-        ok("有佐证时 footnote 是汇总", r.footnote.contains("自动佐证："));
-
-        in = base();
-        in.btDump = bt;
-        in.btLog = "btm_ble_process_adv_addr: bda=84:1E:1A:0C:74:04\n";
-        in.lc3Confirmed = true;
-        r = WizardLogic.eval(3, in);
-        ok("佐证 2：btm_ble_process_adv_addr", check(r, "btm_ble_process_adv_addr").pass);
-
-        in = base();
-        in.btDump = leaBt;
-        in.btLog = null;
-        in.lc3Confirmed = true;
-        r = WizardLogic.eval(3, in);
-        ok("佐证 3：Bonded 里已有 -LEA", check(r, "-LEA 身份").pass);
-
-        // 4) 关键回归：GATT 服务发现里的 184e 不能当佐证（AAC 模式也会打）
-        in = base();
-        in.btDump = bt;
-        in.lc3Confirmed = true;
-        in.btLog = "bta_gattc_search_service: found service "
-                + "0000184e-0000-1000-8000-00805f9b34fb\n"
-                + "bta_gattc_search_service: found service "
-                + "00001846-0000-1000-8000-00805f9b34fb\n";
-        r = WizardLogic.eval(3, in);
-        eq("只有 GATT 服务发现 → 仍 PASS（靠人工确认）", r.status, WizardLogic.Status.PASS);
-        ok("GATT 的 184e 不算佐证", !check(r, "btif_dm_search_devices_evt").pass);
-        ok("GATT 场景显示未检测到", r.footnote.contains("未检测到自动佐证"));
-
-        // 5) 特性开关也不是佐证
-        in = base();
-        in.btDump = bt;
-        in.lc3Confirmed = true;
-        in.btLog = "leaudio_allow_leaudio_only_devices: 1\n"
-                + "leaudio_broadcast_volume_control_for_connected_devices: true\n"
-                + "LEAUDIO enabled\n";
-        r = WizardLogic.eval(3, in);
-        ok("特性开关不算佐证", !check(r, "btif_dm_search_devices_evt").pass);
-        ok("特性开关场景显示未检测到", r.footnote.contains("未检测到自动佐证"));
-
-        // 6) 未勾选 + 无佐证 → FAIL，并提示可以跳过
-        in = base();
-        in.btDump = bt;
-        in.btLog = "nothing useful";
-        r = WizardLogic.eval(3, in);
-        eq("未勾选 + 无佐证 → FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("建议里说明可跳过", r.advice.contains("跳过"));
-
-        // 7) 打码广播地址（回归上一条真机 bug）
-        in = base();
-        in.btDump = leaBt;
-        in.btLog = "btm_ble_process_adv_addr: bda=xx:xx:xx:xx:74:04 addr_type=0\n";
-        r = WizardLogic.eval(3, in);
-        ok("打码地址按尾两段命中佐证", check(r, "btm_ble_process_adv_addr").pass);
-        ok("佐证详情含配对 MAC",
-                check(r, "btm_ble_process_adv_addr").detail.contains("84:1E:1A:0C:74:04"));
-
-        // 8) findLeAudioUuid 严格性
-        ok("btif_dm 行命中", WizardLogic.findLeAudioUuid(
-                "btif_dm_search_devices_evt: 0000184e-0000-1000-8000-00805f9b34fb") != null);
-        ok("GATT 行不命中", WizardLogic.findLeAudioUuid(
-                "bta_gattc_search_service: found service "
-                        + "0000184e-0000-1000-8000-00805f9b34fb") == null);
-        ok("两者混在一起只认 btif_dm", WizardLogic.findLeAudioUuid(
-                "bta_gattc_search_service: found service "
-                        + "0000184e-0000-1000-8000-00805f9b34fb\n"
-                        + "btif_dm_search_devices_evt: 00001846-0000-1000-8000-00805f9b34fb")
-                != null);
-        ok("BTM_GetEirUuidList 命中",
-                WizardLogic.findLeAudioUuid("BTM_GetEirUuidList: 0x184e") != null);
-        ok("特性开关不命中",
-                WizardLogic.findLeAudioUuid("leaudio_allow_leaudio_only_devices") == null);
-        ok("其它服务 UUID 不命中",
-                WizardLogic.findLeAudioUuid("0000180f-0000-1000-8000-00805f9b34fb") == null);
-        ok("空日志安全", WizardLogic.findLeAudioUuid(null) == null);
-    }
-
-    // ------------------------------------------------- 向导：第 4 步
-
-    private static void testWizardLe() {
-        p();
-        p("[15] 向导 · 第 4 步（-LEA 配对）");
-        String two = "Bonded devices:\n"
-                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
-                + "    84:1E:1A:0C:B1:7F [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
-        WizardLogic.Inputs in = base();
-        in.btDump = two;
-        WizardLogic.Result r = WizardLogic.eval(4, in);
-        eq("2 条 → PASS", r.status, WizardLogic.Status.PASS);
-        ok("结论是双耳", r.headline.contains("双耳"));
-
-        String one = "Bonded devices:\n"
-                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
-        in = base();
-        in.btDump = one;
-        r = WizardLogic.eval(4, in);
-        eq("1 条 → 仍算 PASS", r.status, WizardLogic.Status.PASS);
-        ok("提示可能单耳", r.headline.contains("单耳"));
-        ok("建议再点另一条", r.advice.contains("另一条"));
-
-        String three = two
-                + "    84:1E:1A:0C:AA:BB [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
-        in = base();
-        in.btDump = three;
-        r = WizardLogic.eval(4, in);
-        ok("3 条同名 -LEA → 僵尸分支", r.zombie);
-        eq("3 条仍 PASS（≥1）", r.status, WizardLogic.Status.PASS);
-        ok("僵尸原因提到多条", r.zombieReason.contains("多条"));
-
-        in = base();
-        in.btDump = "Bonded devices:\n";
-        r = WizardLogic.eval(4, in);
-        eq("0 条 → FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("建议先回第 3 步", r.advice.contains("第 3 步"));
-    }
-
-    // ------------------------------------------------- 向导：第 5 步
-
-    private static void testWizardActive() {
-        p();
-        p("[16] 向导 · 第 5 步（激活与验证）");
-        String bt = "Profile: LeAudioService\n"
+        p("[10] 僵尸候选判定（在组内不算 / A2DP 连接不算 / 两者都不是才算）");
+        String bt = "  Bonded devices:\n"
+                + "    84:1E:1A:0C:00:01 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    84:1E:1A:0C:00:02 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    84:1E:1A:0C:00:03 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    84:1E:1A:0C:00:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    84:1E:1A:0C:00:05 [BR/EDR][ 0x240404 ] ROSE OpenFeel MK2\n"
+                + "    CC:FF:90:3C:E7:C5 [  LE  ][ 0x000000 ] HUAWEI Band 9-7C5\n"
+                + "\n"
+                + "Profile: LeAudioService\n"
                 + "  currentlyActiveGroupId: 1\n"
-                + "A2dpStateMachine for 84:1E:1A:0C:74:51:\n"
-                + "  mConnectionState: CONNECTED\n"
+                + "  Group: 1\n"
+                + "    group lead: 84:1E:1A:0C:00:02\n"
+                + "  mDevice: XX:XX:XX:XX:00:01\n"
+                + "    StateMachine: name=LeAudioStateMachine state=Connected\n"
+                + "      mSinkAudioLocation: 1\n"
+                + "  mDevice: XX:XX:XX:XX:00:02\n"
+                + "    StateMachine: name=LeAudioStateMachine state=Connected\n"
+                + "      mSinkAudioLocation: 2\n"
+                + "Profile: A2dpService\n"
+                + "  === A2dpStateMachine for 84:1E:1A:0C:00:03 (Active) ===\n"
+                + "    mConnectionState: CONNECTED\n"
+                + "    mCodecConfig: {codecName:AAC,mCodecType:1}\n";
+        DeviceInventory.Snapshot s = DeviceInventory.build(bt, null, null, null);
+
+        DeviceInventory.Device inGroup = s.byAddress("84:1E:1A:0C:00:01");
+        ok("组内 Connected 的 -LEA 不算僵尸",
+                inGroup != null && !inGroup.zombieCandidate);
+        ok("组内设备 leaConnected=true", inGroup != null && inGroup.leaConnected());
+        eq("组内设备左耳标注", inGroup == null ? null : inGroup.ear, "L");
+
+        DeviceInventory.Device lead = s.byAddress("84:1E:1A:0C:00:02");
+        ok("领机不算僵尸", lead != null && !lead.zombieCandidate);
+        ok("领机 groupLead=true", lead != null && lead.groupLead);
+        eq("领机右耳标注", lead == null ? null : lead.ear, "R");
+
+        DeviceInventory.Device a2dp = s.byAddress("84:1E:1A:0C:00:03");
+        ok("A2DP 连接的 -LEA 不算僵尸",
+                a2dp != null && a2dp.a2dpConnected && !a2dp.zombieCandidate);
+
+        DeviceInventory.Device dead = s.byAddress("84:1E:1A:0C:00:04");
+        ok("既不在组也不在 A2DP → 僵尸候选",
+                dead != null && dead.zombieCandidate);
+        ok("僵尸候选没有组状态", dead != null && dead.leaState == null);
+
+        DeviceInventory.Device classic = s.byAddress("84:1E:1A:0C:00:05");
+        ok("经典设备永远不是僵尸候选",
+                classic != null && classic.isClassic() && !classic.zombieCandidate);
+
+        DeviceInventory.Device band = s.byAddress("CC:FF:90:3C:E7:C5");
+        ok("不带 -LEA 的 LE 设备不是僵尸候选",
+                band != null && band.isLe() && !band.zombieCandidate);
+
+        eq("僵尸候选数量", Integer.valueOf(s.zombieCandidates().size()),
+                Integer.valueOf(1));
+        eq("LEA 配对数量", Integer.valueOf(s.leaPairs().size()), Integer.valueOf(4));
+    }
+
+    // ------------------------------------------------------------ 三态判定
+
+    private static void testThreeState() {
+        p();
+        p("[11] 三态判定（LEA 正常 / LEA 未连接 / 耳机不在 LC3 模式）");
+        String groupOn = "Profile: LeAudioService\n"
+                + "  currentlyActiveGroupId: 1\n"
+                + "  Group: 1\n"
+                + "    group lead: 84:1E:1A:0C:74:04\n"
+                + "  mDevice: 84:1E:1A:0C:74:04\n"
+                + "    StateMachine: name=LeAudioStateMachine state=Connected\n"
+                + "      mSinkAudioLocation: 2\n"
+                + "Bonded devices:\n"
+                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    84:1E:1A:0C:74:51 [BR/EDR][ 0x240404 ] ROSE OpenFeel MK2\n";
+        String groupOff = "Profile: LeAudioService\n"
+                + "  currentlyActiveGroupId: -1\n"
+                + "Bonded devices:\n"
+                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    84:1E:1A:0C:74:51 [BR/EDR][ 0x240404 ] ROSE OpenFeel MK2\n";
+        String noLeaPair = "Profile: LeAudioService\n"
+                + "  currentlyActiveGroupId: -1\n"
                 + "Bonded devices:\n"
                 + "    84:1E:1A:0C:74:51 [BR/EDR][ 0x240404 ] ROSE OpenFeel MK2\n"
-                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
-        String audio = "  - STREAM_MUSIC:\n"
-                + "      Devices: 2 (speaker, ble_headset)\n";
-        String log = "ASE state: Streaming (0x4)\n"
-                + "active configuration name: "
-                + "Two-OneChan-SnkAse-Lc3_48_2_155octs_High_Reliability_2\n";
+                + "A2dpStateMachine for 84:1E:1A:0C:74:51:\n"
+                + "  mConnectionState: CONNECTED\n";
+        String bleRoute = "  - STREAM_MUSIC:\n      Devices: 2 (speaker, ble_headset)\n";
+        String a2dpRoute = "  - STREAM_MUSIC:\n      Devices: 1 (bt_a2dp)\n";
+        String advLog = "LC3=active configuration name: Two-OneChan-Lc3_48_2\nADV=42";
+        String noAdvLog = "LC3=active configuration name: Two-OneChan-Lc3_48_2\nADV=0";
 
-        WizardLogic.Inputs in = base();
-        in.btDump = bt;
-        in.audioDump = audio;
-        in.btLog = log;
-        WizardLogic.Result r = WizardLogic.eval(5, in);
-        eq("四项全绿 → PASS", r.status, WizardLogic.Status.PASS);
-        ok("结论提到 ble_headset", r.headline.contains("ble_headset"));
+        eq("组 1 + ble_headset → 正常",
+                Integer.valueOf(DeviceInventory.stateOf(
+                        DeviceInventory.build(groupOn, bleRoute, advLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NORMAL));
+        eq("组 1 + ble_headset + bt_a2dp 同时存在 → 仍然正常",
+                Integer.valueOf(DeviceInventory.stateOf(DeviceInventory.build(groupOn,
+                        "  - STREAM_MUSIC:\n      Devices: 3 (speaker, ble_headset, bt_a2dp)\n",
+                        advLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NORMAL));
+        eq("组 1 但音乐走 bt_a2dp → 未连接",
+                Integer.valueOf(DeviceInventory.stateOf(
+                        DeviceInventory.build(groupOn, a2dpRoute, advLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NOT_CONNECTED));
+        eq("组 1 且没有路由信息 → 未连接",
+                Integer.valueOf(DeviceInventory.stateOf(DeviceInventory.build(groupOn,
+                        null, advLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NOT_CONNECTED));
 
-        in = base();
-        in.btDump = bt.replace("currentlyActiveGroupId: 1",
-                "currentlyActiveGroupId: -1");
-        in.audioDump = audio;
-        in.btLog = log;
-        r = WizardLogic.eval(5, in);
-        eq("groupId=-1 → FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("第 1 项失败", !r.checks.get(0).pass);
-        ok("仍给出播放建议", r.advice.contains("第 4 步"));
+        eq("组 -1 + 有广播但没配对 → 配对缺失",
+                Integer.valueOf(DeviceInventory.stateOf(
+                        DeviceInventory.build(noLeaPair, a2dpRoute, advLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NO_PAIR));
+        eq("组 -1 + 没广播也没配对 → 不在 LC3 模式",
+                Integer.valueOf(DeviceInventory.stateOf(
+                        DeviceInventory.build(noLeaPair, a2dpRoute, noAdvLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NOT_LC3));
+        eq("组 -1 + 有 -LEA 但日志没有 LE 广播 → 不在 LC3 模式",
+                Integer.valueOf(DeviceInventory.stateOf(
+                        DeviceInventory.build(groupOff, a2dpRoute, noAdvLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NOT_LC3));
+        eq("组 -1 + 有 -LEA + 有 LE 广播 → 未连接",
+                Integer.valueOf(DeviceInventory.stateOf(
+                        DeviceInventory.build(groupOff, a2dpRoute, advLog, null))),
+                Integer.valueOf(DeviceInventory.ST_NOT_CONNECTED));
+        eq("组 -1 + 有 -LEA + 日志读不到 → 不敢判 LC3，算未连接",
+                Integer.valueOf(DeviceInventory.stateOf(
+                        DeviceInventory.build(groupOff, a2dpRoute, null, null))),
+                Integer.valueOf(DeviceInventory.ST_NOT_CONNECTED));
+        eq("日志 NO_LOG 时 logRead=false", Boolean.valueOf(
+                DeviceInventory.build(groupOff, a2dpRoute, "NO_LOG", null).logRead),
+                Boolean.FALSE);
+        eq("空快照按未连接处理",
+                Integer.valueOf(DeviceInventory.stateOf(null)),
+                Integer.valueOf(DeviceInventory.ST_NOT_CONNECTED));
 
-        in = base();
-        in.btDump = bt;
-        in.audioDump = "  - STREAM_MUSIC:\n      Devices: 1 (bt_a2dp)\n";
-        in.btLog = log;
-        r = WizardLogic.eval(5, in);
-        ok("媒体走 bt_a2dp → 第 2 项失败", !r.checks.get(1).pass);
-
-        in = base();
-        in.btDump = bt;
-        in.audioDump = audio;
-        in.btLog = "ASE state: Idle (0x0)\n"
-                + "active configuration name: Two-OneChan-SnkAse-Lc3_48_2\n";
-        r = WizardLogic.eval(5, in);
-        ok("ASE 不是 Streaming → 第 3 项失败", !r.checks.get(2).pass);
-
-        in = base();
-        in.btDump = bt;
-        in.audioDump = audio;
-        in.btLog = "ASE state: Streaming (0x4)\n"
-                + "active configuration name: two-onechan-lc3_48_2\n";
-        r = WizardLogic.eval(5, in);
-        ok("Lc3 大小写不敏感", r.checks.get(2).pass);
-
-        in = base();
-        in.btDump = "Profile: LeAudioService\n  currentlyActiveGroupId: 1\n"
-                + "Bonded devices:\n"
-                + "    84:1E:1A:0C:74:51 [BR/EDR][ 0x240404 ] ROSE OpenFeel MK2\n";
-        in.audioDump = audio;
-        in.btLog = log;
-        r = WizardLogic.eval(5, in);
-        ok("经典链路掉线 → 第 4 项失败", !r.checks.get(3).pass);
+        eq("正常标签", DeviceInventory.stateLabel(DeviceInventory.ST_NORMAL), "LEA 正常");
+        eq("未连接标签", DeviceInventory.stateLabel(DeviceInventory.ST_NOT_CONNECTED),
+                "LEA 未连接");
+        eq("不在 LC3 标签", DeviceInventory.stateLabel(DeviceInventory.ST_NOT_LC3),
+                "耳机不在 LC3 模式");
     }
 
-    // ------------------------------------------------- 向导：第 6 步
+    // -------------------------------------------------------------- 工具
 
-    private static void testWizardFinish(File root) throws Exception {
+    private static void testHelpers() {
         p();
-        p("[17] 向导 · 第 6 步（写入 auto_mac / target_macs）");
-        File f = new File(root, "dbg_bt_connected.txt");
+        p("[12] 名称分类 / MAC 工具 / 文案");
+        ok("OpenFeel 是音频设备", DeviceInventory.isAudioName("ROSE OpenFeel MK2"));
+        ok("手环不是音频设备", !DeviceInventory.isAudioName("HUAWEI Band 9-7C5"));
+        ok("中文耳机也命中", DeviceInventory.isAudioName("小米真无线降噪耳机 3"));
+        ok("空名字不算", !DeviceInventory.isAudioName(""));
+        ok("null 不算", !DeviceInventory.isAudioName(null));
+
+        ok("完整 MAC 可用", DeviceInventory.usableMac("84:1E:1A:0C:74:04"));
+        ok("打码 MAC 不可用", !DeviceInventory.usableMac("XX:XX:XX:XX:74:04"));
+        ok("不完整 MAC 不可用", !DeviceInventory.usableMac("84:1E:1A"));
+        ok("null MAC 不可用", !DeviceInventory.usableMac(null));
+        ok("乱码 MAC 不可用", !DeviceInventory.usableMac("ZZ:ZZ:ZZ:ZZ:ZZ:ZZ"));
+
+        eq("尾两段", DeviceInventory.shortAddr("XX:XX:XX:XX:B1:7F"), "B1:7F");
+        eq("null 地址", DeviceInventory.shortAddr(null), "—");
+        eq("不完整地址原样返回", DeviceInventory.shortAddr("bad"), "bad");
+
+        eq("MAC 列表拼接", DeviceInventory.joinMacs(
+                Arrays.asList("84:1e:1a:0c:74:04", "84:1E:1A:0C:B1:7F")),
+                "84:1E:1A:0C:74:04,84:1E:1A:0C:B1:7F");
+        eq("空列表", DeviceInventory.joinMacs(new ArrayList<String>()), "");
+        eq("null 列表", DeviceInventory.joinMacs(null), "");
+
+        eq("配置名压短",
+                DeviceInventory.codecLabel(
+                        "Two-OneChan-SnkAse-Lc3_48_2_155octs_High_Reliability_2"),
+                "Lc3_48_2");
+        eq("不匹配形状时长名截断", DeviceInventory.codecLabel(
+                "Two-OneChan-SnkAse-Something_Else_Entirely_2_xyz").length(),
+                Integer.valueOf(29));
+        ok("null 配置名", DeviceInventory.codecLabel(null) == null);
+
+        DeviceInventory.Snapshot empty = DeviceInventory.build(null, null, null, null);
+        ok("空 dump 得到空清单", empty.devices.isEmpty());
+        ok("空 dump isEmpty", empty.isEmpty());
+        ok("空 dump 无组", !empty.hasLeaGroup());
+        ok("空 dump 领机描述为 null", empty.leadSummary() == null);
+    }
+
+    // ------------------------------------------------------- build() 全链路
+
+    private static void testFullPipeline(String fixtures, String dbg) throws Exception {
+        p();
+        p("[13] build() 全链路（真实 dump + 合成 audio / 日志 / 通知）");
+        File f = new File(fixtures, "dbg_bt_connected.txt");
+        String audio = "  - STREAM_MUSIC:\n      Devices: 2 (speaker, ble_headset)\n";
+        String log = "LC3=10-28 15:11:02.000 bt_le_audio: active configuration name: "
+                + "Two-OneChan-SnkAse-Lc3_48_2_155octs_High_Reliability_2\nADV=17";
+        String notif = "    android.text=左耳: 87% 右耳: 84% 充电仓: 100%\n";
         if (!f.exists()) {
             p("  SKIP  找不到 " + f.getAbsolutePath());
-            return;
+        } else {
+            String d = read(f);
+            DeviceInventory.Snapshot s = DeviceInventory.build(d, audio, log, notif);
+            eq("设备数", Integer.valueOf(s.devices.size()), Integer.valueOf(4));
+            eq("组 id", Integer.valueOf(s.groupId), Integer.valueOf(1));
+            eq("路由", s.audioRoute, "ble_headset");
+            eq("LC3 配置名", s.lc3Name,
+                    "Two-OneChan-SnkAse-Lc3_48_2_155octs_High_Reliability_2");
+            eq("编码（压短）", DeviceInventory.codecLabel(s.lc3Name), "Lc3_48_2");
+            eq("电量原文", s.batteryText, "左耳: 87% 右耳: 84% 充电仓: 100%");
+            eq("电量显示行", DeviceInventory.batteryLabel(s.batteryText),
+                    "电量：左 87% 右 84% 仓 100%");
+            eq("三态", Integer.valueOf(DeviceInventory.stateOf(s)),
+                    Integer.valueOf(DeviceInventory.ST_NORMAL));
+            ok("logRead", s.logRead);
+            ok("hasLeaAdv", s.hasLeaAdv);
+            eq("领机描述", s.leadSummary(), "右耳（74:04）");
+            ok("没有 issues", s.issues.isEmpty());
+            ok("没有 root 需求", !s.needsRoot);
         }
-        String real = read(f);
-        WizardLogic.Inputs in = base();
-        in.btDump = real;
-        WizardLogic.Result r = WizardLogic.eval(6, in);
-        eq("还没写入 → READY", r.status, WizardLogic.Status.READY);
-        eq("auto_mac 取第一条", r.desiredAutoMac, "84:1E:1A:0C:74:04");
-        eq("target_macs 全量", WizardLogic.joinMacs(r.desiredTargetMacs),
-                "84:1E:1A:0C:74:04,84:1E:1A:0C:B1:7F");
 
-        in.autoMac = "84:1E:1A:0C:74:04";
-        in.targetMacs = "84:1e:1a:0c:b1:7f,84:1E:1A:0C:74:04";
-        r = WizardLogic.eval(6, in);
-        eq("属性已一致 → PASS", r.status, WizardLogic.Status.PASS);
+        // 经典连着但完全没有 -LEA（bt3）：三态必须是「不在 LC3 模式」
+        File bt3 = new File(dbg, "bt3.txt");
+        if (bt3.exists()) {
+            String d3 = read(bt3);
+            DeviceInventory.Snapshot s3 = DeviceInventory.build(d3, audio, log, null);
+            ok("bt3：经典 A2DP 已连接", s3.classicConnected());
+            ok("bt3：没有 -LEA 配对", !s3.hasLeaPaired());
+            eq("bt3：三态 = 配对缺失（有广播但没配对）",
+                    Integer.valueOf(DeviceInventory.stateOf(s3)),
+                    Integer.valueOf(DeviceInventory.ST_NO_PAIR));
+            eq("bt3：经典编解码器", s3.codecName, "AAC");
+        } else {
+            p("  SKIP  找不到 " + bt3.getAbsolutePath());
+        }
 
-        ok("target_macs 顺序无关",
-                WizardLogic.sameMacSet("84:1E:1A:0C:B1:7F,84:1E:1A:0C:74:04",
-                        Arrays.asList("84:1E:1A:0C:74:04", "84:1E:1A:0C:B1:7F")));
-        ok("target_macs 缺一个不算一致",
-                !WizardLogic.sameMacSet("84:1E:1A:0C:74:04",
-                        Arrays.asList("84:1E:1A:0C:74:04", "84:1E:1A:0C:B1:7F")));
-        ok("target_macs 空值不算一致",
-                !WizardLogic.sameMacSet(null, Arrays.asList("84:1E:1A:0C:74:04")));
-
-        in.btDump = "Bonded devices:\n";
-        r = WizardLogic.eval(6, in);
-        eq("没有 -LEA → FAIL", r.status, WizardLogic.Status.FAIL);
-        ok("建议回第 4 步", r.advice.contains("第 4 步"));
+        // auto_mac 优先级：模块 status > 配对列表第一条 -LEA > null
+        String bt = "Bonded devices:\n"
+                + "    84:1E:1A:0C:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n"
+                + "    84:1E:1A:0C:B1:7F [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
+        DeviceInventory.Snapshot sb = DeviceInventory.build(bt, null, null, null);
+        eq("status 的 auto_mac 优先",
+                DeviceInventory.autoMac(sb,
+                        "group=1; mac=84:1E:1A:0C:74:04; bonded=1"),
+                "84:1E:1A:0C:74:04");
+        eq("status 为空时取第一条 -LEA",
+                DeviceInventory.autoMac(sb, "group=-1; mac=; bonded=0"),
+                "84:1E:1A:0C:74:04");
+        eq("status 打码时回退到配对列表",
+                DeviceInventory.autoMac(sb, "group=-1; mac=XX:XX:XX:XX:74:04; bonded=1"),
+                "84:1E:1A:0C:74:04");
+        eq("没有 status 时取第一条 -LEA", DeviceInventory.autoMac(sb, null),
+                "84:1E:1A:0C:74:04");
+        String maskedOnly = "Bonded devices:\n"
+                + "    XX:XX:XX:XX:74:04 [  LE  ][ 0x240404 ] ROSE OpenFeel MK2-LEA\n";
+        eq("只有打码地址时取不到 auto_mac",
+                DeviceInventory.autoMac(DeviceInventory.build(maskedOnly, null, null, null),
+                        null), null);
+        eq("空清单取不到 auto_mac", DeviceInventory.autoMac(null, null), null);
     }
 
-    // ------------------------------------------------- 向导：广播消息
-
-    private static void testWizardMessages() {
-        p();
-        p("[18] 向导 · 模块广播消息与日志判定");
-        ok("pong 成功", !WizardLogic.isFailMsg("pong"));
-        ok("forget 成功", !WizardLogic.isFailMsg("84:1E:1A:0C:74:04=true;"));
-        ok("connect 成功", !WizardLogic.isFailMsg("connect=true"));
-        ok("bond 成功", !WizardLogic.isFailMsg("bond=true"));
-        ok("failed 开头失败", WizardLogic.isFailMsg("failed: java.lang.Exception"));
-        ok("ERR 开头失败", WizardLogic.isFailMsg("ERR(x)"));
-        ok("null 失败", WizardLogic.isFailMsg("null"));
-        ok("null 消息失败", WizardLogic.isFailMsg(null));
-        ok("unknown cmd 失败", WizardLogic.isFailMsg("unknown cmd: foo"));
-        ok("逐项 ERR 失败",
-                WizardLogic.isFailMsg("A=true;B=ERR(java.lang.IllegalStateException)"));
-        ok("逐项 false 失败", WizardLogic.isFailMsg("A=false;"));
-        ok("空消息不算失败", !WizardLogic.isFailMsg("   "));
-
-        ok("日志 status: 9 命中",
-                Parsers.bondAuthFailed(
-                        "pairing_report_bond_state_change: bd_addr=XX, status: 9"));
-        ok("status: 0 不命中",
-                !Parsers.bondAuthFailed(
-                        "pairing_report_bond_state_change: bd_addr=XX, status: 0"));
-        ok("无关日志行不命中", !Parsers.bondAuthFailed("bond state changed status: 9"));
-        ok("null 日志不命中", !Parsers.bondAuthFailed(null));
-
-        eq("intValue 正常", Integer.valueOf(Parsers.intValue("27\n", -1)),
-                Integer.valueOf(27));
-        eq("intValue 失败默认", Integer.valueOf(Parsers.intValue("x", -1)),
-                Integer.valueOf(-1));
-        eq("状态持久化解析", WizardLogic.parseStatus("SKIP"), WizardLogic.Status.SKIP);
-        eq("状态持久化坏值", WizardLogic.parseStatus("bogus"),
-                WizardLogic.Status.NONE);
-
-        eq("步骤数", Integer.valueOf(WizardLogic.STEP_COUNT), Integer.valueOf(7));
-        ok("徽章文案含符号", WizardLogic.badge(WizardLogic.Status.PASS).contains("✅"));
-        ok("跳过徽章", WizardLogic.badge(WizardLogic.Status.SKIP).contains("跳过"));
-    }
-
-    // ------------------------------------------------- 向导：空输入健壮性
-
-    private static void testWizardRobustness() {
-        p();
-        p("[19] 向导 · 空输入 / 无 root 不崩溃");
-        for (int s = 0; s < WizardLogic.STEP_COUNT; s++) {
-            boolean threw = false;
-            WizardLogic.Result er = null;
-            try {
-                er = WizardLogic.eval(s, new WizardLogic.Inputs());
-            } catch (Throwable t) {
-                threw = true;
-            }
-            ok("第 " + s + " 步空输入不抛异常", !threw && er != null && er.status != null);
-        }
-        boolean threw = false;
-        WizardLogic.Result bad = null;
-        try {
-            bad = WizardLogic.eval(99, new WizardLogic.Inputs());
-        } catch (Throwable t) {
-            threw = true;
-        }
-        ok("未知步骤返回 FAIL 而不是异常",
-                !threw && bad != null && bad.status == WizardLogic.Status.FAIL);
-        ok("空 dump 的 Bonded 列表为空", Parsers.bondedDevices("").isEmpty());
-        ok("findAdvLine 空输入安全", WizardLogic.findAdvLine(null, "84:1E:1A") == null);
-        ok("isFailMsg 空串不崩", !WizardLogic.isFailMsg(""));
-    }
-
-    // ------------------------------------------------------------------ Shell
+    // ------------------------------------------------------------- Shell
 
     private static void testShellSmoke() {
         p();
-        p("[10] Shell 无 root 降级（本机无 su 也必须是安全失败）");
+        p("[14] Shell 无 root 降级（本机没有 su 也必须是安全失败）");
         eq("quote 转义", Shell.quote("a'b"), "'a'\\''b'");
         eq("quote 空串", Shell.quote(null), "''");
 
@@ -908,5 +804,6 @@ public class ParseSelfTest {
         ok("root 探测不抛异常", !rootThrew);
         p("        本机 rootAvailable=" + root + "（Windows 上应为 false）");
         ok("rootCached 已可读", Shell.rootCached() != null);
+        ok("无 root 时 groupIdNow 返回 -1", DeviceInventory.groupIdNow() == -1);
     }
 }

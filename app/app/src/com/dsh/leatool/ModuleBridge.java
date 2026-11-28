@@ -131,7 +131,9 @@ final class ModuleBridge {
 
         try {
             Intent i = new Intent(ACTION_CMD);
-            i.setPackage(MODULE_PKG);
+            // 注意：不能 setPackage(...)
+            // 接收器是在蓝牙进程里动态注册的，实测 setPackage("com.dsh.lea") 或
+            // setPackage("com.android.bluetooth") 都收不到，只有隐式广播能送达。
             i.putExtra("cmd", cmd);
             if (mac != null) {
                 i.putExtra("mac", mac);
@@ -178,7 +180,28 @@ final class ModuleBridge {
             h.removeCallbacks(p.timeout);
         }
         if (p.cb != null) {
-            p.cb.onResult(!WizardLogic.isFailMsg(msg), msg, false);
+            p.cb.onResult(!isFailMsg(msg), msg, false);
         }
+    }
+
+    /** 模块回的 msg 是否算失败（failed / ERR / null 开头，或逐项 =ERR / =false）。 */
+    static boolean isFailMsg(String msg) {
+        if (msg == null) {
+            return true;
+        }
+        String s = msg.trim();
+        if (s.isEmpty()) {
+            return false;
+        }
+        String low = s.toLowerCase(java.util.Locale.US);
+        return low.startsWith("failed")
+                || low.startsWith("err")
+                || low.equals("null")
+                || low.startsWith("null ")
+                || low.startsWith("error")
+                || low.startsWith("unknown cmd")
+                || low.startsWith("adapter")
+                || low.contains("=err(")
+                || low.contains("=false");
     }
 }
