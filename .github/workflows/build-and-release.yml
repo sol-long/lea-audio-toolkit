@@ -35,7 +35,7 @@ jobs:
         working-directory: module
         run: python -X utf8 tools/get_sdk.py
 
-      - name: 单元测试（解析 / 判据，230+ 用例）
+      - name: 单元测试（解析 / 判据，144+ 用例）
         working-directory: app
         run: python -X utf8 tools/selftest.py
 
@@ -74,6 +74,12 @@ jobs:
             | 文件 | 说明 |
             | --- | --- |
             | `LEAEnabler.apk` | Xposed 模块，装好后在 LSPosed / Vector 里启用，作用域选「蓝牙」 |
-            | `LEAToolbox.apk` | 调试 App，打开后进「向导」Tab 跟 7 步走 |
+            | `LEAToolbox.apk` | 调试 App，只有两页：「状态」看结论，「蓝牙管理」管配对 |
 
-            详细步骤见 [README](README.md) 与 [docs/USAGE.md](docs/USAGE.md)。
+            ## 用法（三步）
+
+            1. 装模块 → 框架里启用，作用域选「蓝牙」
+            2. 装 App → 打开看「状态」页结论（正常 / 未连接 / 不在 LC3 模式 / 配对缺失）
+            3. 不是「LEA 正常」就点 **一键修复**；提示重配时点系统弹框的「配对」
+
+            详细步骤见 [docs/USAGE.md](docs/USAGE.md)，原理见 [docs/FINDINGS.md](docs/FINDINGS.md)。

@@ -493,10 +493,10 @@ sendBroadcast(i);
    因此发送方校验只能记录、不能拦截。当前策略：**不校验**，仅记日志。
    如需收紧，可改为「命令带一次性 token」
 
-### 12.4 后续
+### 12.4 后续（已实现）
 
-向导页（App 第 5 个 Tab）将使用这套通道实现：
-删除僵尸配对、立即连接、立即配对，全部无需重启蓝牙。
+这套通道最终由 App 的两页使用：**状态页的一键修复**（connect / bond / status 轮询）
+与**蓝牙管理页**（forget 单条 + 多选批量、connect、disconnect），全部无需重启蓝牙。
 
 
 ---
@@ -505,9 +505,9 @@ sendBroadcast(i);
 
 | 产物 | 路径 | 说明 |
 | --- | --- | --- |
-| **使用手册** | `docs/USAGE.md` | 首次配置 / 日常使用 / 故障排查 / 配置速查 |
-| 模块 APK | `dist/LEAEnabler.apk`（29 KB） | UUID 注入 + 自动连接 + 广播命令通道 |
-| 工具 App | `../lea-toolbox-java/dist/LEAToolbox.apk`（76.5 KB） | 5 个 Tab：状态 / 操作 / 探测 / 诊断 / 向导 |
+| **使用手册** | `docs/USAGE.md` | 首次配置 / 四态判定 / 一键修复 / 蓝牙管理 / 故障排查 / 配置速查 |
+| 模块 APK | `dist/LEAEnabler.apk`（29 KB） | UUID 注入 + 白名单绕过 + 看门狗 + 广播命令通道 |
+| 工具 App | `dist/LEAToolbox.apk`（48.5 KB） | 两页：状态 / 修复、蓝牙管理 |
 | 抓包工具 | `tools/parse_rfcomm.py` 等 | btsnoop 全链路解析（含打码地址） |
 | 探针 | `BatteryProbe` / `SppProbe` | 电量协议逆向用（默认不触发） |
 
@@ -515,7 +515,112 @@ sendBroadcast(i);
 
 - 双模共存（LC3 音频 + 经典链路）重启后自动恢复
 - 恢复出厂全流程两次验证通过
-- 向导 0→6 步真机跑通，自动写入 auto_mac/target_macs
-- 广播命令通道（ping/connect/forget）
-- App 五个 Tab 全部可用
+- 看门狗：蓝牙重启后 31 秒自动拉起 LE 组
+- 一键修复：配对被系统删掉后，点一次 30 秒恢复（含重配 LEA 身份）
+- 广播命令通道（ping / status / connect / bond / disconnect / forget）
+- App 两页全部可用
 - 电量只能靠 App 通知（厂商协议未解）
+
+
+---
+
+## 14. 为什么过一会会掉回 AAC（2026-11-02，真机日志）
+
+### 14.1 现象
+
+日常使用中，耳机从 LEA 模式掉回「普通模式」（AAC）：
+- 听感上伴随一次细微断音
+- 之后手机一直走经典 A2DP
+- 只有「删掉两条 -LEA 配对再重新配对」才能恢复
+
+### 14.2 日志证据（10-30 ~ 11-02 共 11 份日志）
+
+| 日志 | `LeAudio devices` 行数 | 说明 |
+| --- | --- | --- |
+| 11-01 12:57（跨 10 小时） | **0** | 整段没有 LEA |
+| 11-02 10:00 | 15 | 全是 `Lead[null] - member_1[null]` |
+| 11-02 14:52 | 9 | 同上 |
+| 11-02 16:58 之后 | 111 | 正常 |
+
+掉线时刻（11-02 13:37:42-45）：
+```
+13:37:42  getActiveDevices: LeAudio devices: Lead[null] - member_1[null]
+13:37:43  bta_av_sig_chg: AVDT_CONNECT_IND_EVT: peer xx:xx:xx:xx:74:51   ← 经典连上
+13:37:43  getActiveDevices: LeAudio devices: Lead[null] ...              ← 组仍然是空的
+```
+之后该时段对耳机地址的连接尝试 = **0 次**（只有 `Acl is not connected` 和存储读取）。
+
+恢复方式：16:58 蓝牙重启 → 16:59:17 GATT 连上 → 16:59:37 组恢复。
+
+### 14.3 根因
+
+模块旧实现 `scheduleAutoConnect()` 只在**蓝牙就绪后 6 秒**连一次 LE Audio，**没有任何重试**。
+
+耳机从充电仓取出时，经典链路（A2DP）总是先建立，此时 LE Audio 组是空的；
+如果那一次 `connect()` 没赶上（耳机还没开始广播 LE），之后就再也没有人去连它，
+系统就一直停在 AAC —— 直到用户手动重配或重启蓝牙。
+
+### 14.4 修复
+
+模块改为**常驻看门狗**（单线程，随蓝牙生命周期；等待用 `wait/notify`，不轮询）：
+
+| 场景 | 行为 |
+| --- | --- |
+| 组正常 | 60 秒确认一次（几乎零开销） |
+| 组丢了 + 被管理耳机经典已连 + 有配对 | `connect()` → 2.5 秒复查 → 退避 8→15→30→60 秒 |
+| 组丢了 + 配对不见了 | 60 秒确认一次，**只记日志等用户修复**（不自动弹配对框） |
+| 被管理耳机经典没连（或在连别的耳机） | 睡 30 分钟（约 48 次唤醒/天） |
+| 蓝牙关闭 / 模块禁用 | 线程退出（开机后先给 30 秒宽限，避免误判） |
+
+额外 trigger：hook `A2dpService#connectionStateChanged`，经典一连接就立刻把看门狗踢醒。
+
+每次尝试都会验证组是否真的建立（`getActiveGroupId() >= 0`），
+因为 `connect()` 返回 true 并不代表成功 —— 实测耳机不广播时它返回 true/false 都可能但组仍为 -1。
+
+### 14.5 关键结论
+
+- **手机侧能做的**：耳机在广播 LE 时，尽快把它连上
+- **手机侧做不到的**：耳机不广播 LE 时（AAC 模式/休眠），任何重试都无效，必须让耳机重新进入 L3
+  → App 的三态里专门有「耳机不在 LC3 模式」这一档，引导用户去 Roselink
+
+### 14.6 复现方法（调试用）
+
+```bash
+# 主动断开 LE Audio（模拟掉线）
+adb shell am broadcast -a com.dsh.lea.action.CMD \
+  --es cmd disconnect --es mac 84:1E:1A:0C:74:04 --es req d1
+
+# 观察组是否被看门狗拉回
+adb shell 'dumpsys bluetooth_manager | grep currentlyActiveGroupId'
+```
+
+
+### 14.7 追加：LEA 配对被系统删掉（2026-11-02 18:37 观测）
+
+日志显示 LEA 配对（74:04 / B1:7F）被**系统侧**删除：
+
+```
+18:37:46.394 [BluetoothAdapterService] getProfileConnectionState profile:2, pkg: com.oplus.nas, state:2
+18:37:46.395 [BatteryStateMachine] make for device xx:xx:xx:xx:74:04
+18:37:46.395 removeBondNative:
+18:37:46.395 btif_dm_remove_bond: bd_addr=xx:xx:xx:xx:74:04
+18:37:46.441 btif_dm_remove_bond: bd_addr=xx:xx:xx:xx:b1:7f
+```
+
+`com.oplus.nas` = `NetworkAssistSys`（/mnt/opex/com.oplus.NetworkAssistSys@16001062）。
+它在查询 A2DP 连接状态后触发了 `removeBond`，两条 LE-Only 配对被一起清掉。
+这与 ColorOS 的特性开关 `cleanupLeOnlyDeviceType`（dumpsys 里 `[■]` 已开启）吻合。
+
+**影响**：这就是「必须删配对重配」的根因之一 —— 不是用户操作，是系统在清理 LE-only 配对。
+
+**为什么不自动补配对**：实测 `createBond(TRANSPORT_LE)` 会弹**系统配对确认框**，
+而且能被多次调用堆叠出多个对话框。所以：
+- 看门狗只检测 `bond missing` 并记录，**不自动配对**
+- 补配对交给 App 的「一键修复」，由用户知情后触发（会看到系统配对框）
+
+### 14.8 恢复路径（人工）
+
+1. 耳机放回充电仓，长按 3 秒进配对模式
+2. 打开 Roselink 连接耳机 → 切到 L3/LC3（耳机会重启并开始广播 LE）
+3. App「状态」页会从「耳机不在 LC3 模式」变为「LEA 未连接」
+4. 点「一键修复」：先 connect；若配对已被系统删掉，会走「删除并重配 LEA」（会弹系统配对框，需确认）
